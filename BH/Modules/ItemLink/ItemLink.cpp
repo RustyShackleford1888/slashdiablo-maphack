@@ -3592,7 +3592,9 @@ void ItemLink::OnLoad() {
 		InitializeCriticalSection(&gLock);
 		gLockReady = true;
 	}
-	InstallDrawHook();
+	// DrawText stays unhooked here. PlugY's multi-page stash follows the gold-max
+	// call at D2Client+0x99A32 into the FF 25 thunk at +0xD37E during its own init,
+	// and this DLL is loaded from that init. An E9 on the thunk makes that read fail.
 	InstallWhisperHook();
 	InstallCommandHook();
 }
@@ -3608,6 +3610,9 @@ void ItemLink::OnUnload() {
 }
 
 void ItemLink::OnLoop() {
+	// First game-loop tick is after every DLL has finished init, so PlugY has already
+	// read the DrawText thunk. Item-link notes still cover text drawn from here on.
+	InstallDrawHook();
 	if (!D2CLIENT_GetPlayerUnit()) {
 		gQueuedInsert.clear();
 		gOpenChat = false;
