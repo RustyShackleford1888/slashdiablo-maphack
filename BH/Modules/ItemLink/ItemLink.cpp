@@ -69,6 +69,7 @@ static std::deque<uint32_t> gItemOrder;
 struct PendingLink {
 	wstring token;
 	string blob;
+	int color;
 };
 static vector<PendingLink> gPending;
 // Pieces of one tooltip that did not fit in the first message.
@@ -95,6 +96,8 @@ struct TipParts {
 static std::unordered_map<string, TipParts> gAssembly;
 static BYTE* gWhisperSite = NULL;
 static DWORD gWhisperReturn = 0;
+static DWORD gChatPrintReturn = 0;
+static BYTE* gChatPrintSite = NULL;
 static BYTE* gCommandSite = NULL;
 static DWORD gCommandReturn = 0;
 static vector<HitRect> gRects;
@@ -672,6 +675,9 @@ static bool IsCountLabel(const string& name) {
 }
 
 static string MiscCodeName(UnitAny* item);
+static string MultilineItemName(UnitAny* item);
+static string MultilineItemLead(UnitAny* item);
+static bool AppendMultilineNamestr(UnitAny* item, LinkedItem& out);
 
 static string ItemLabel(UnitAny* item) {
 	wchar_t buffer[256];
@@ -732,8 +738,14 @@ static string ItemLabel(UnitAny* item) {
 	if (label.empty() || label == "Item" || IsCountLabel(label) || (sawCount && named.empty())) {
 		string misc = MiscCodeName(item);
 		if (!misc.empty())
-			return misc;
+			label = misc;
 	}
+	// Extractor namestr is stored bottom-first, so the first line is
+	// "Strange Cube" and the last line is "Ohm Rune Extractor".
+	string realName = MultilineItemName(item);
+	string lead = MultilineItemLead(item);
+	if (!realName.empty() && (label == lead || label.empty() || label == "Item" || IsCountLabel(label)))
+		return realName;
 	return label;
 }
 
@@ -1391,6 +1403,8 @@ static wstring StripStatRanges(const wstring& line) {
 }
 
 static void AddGameNameLines(UnitAny* item, LinkedItem& out) {
+	if (AppendMultilineNamestr(item, out))
+		return;
 	wchar_t buffer[256];
 	buffer[0] = 0;
 	if (!item || !item->pItemData || !CallGetItemName(item, buffer, 256))
@@ -1546,6 +1560,213 @@ static wchar_t* LookupSpellText(const char* key) {
 	if (same)
 		return NULL;
 	return text;
+}
+
+struct MiscInfo {
+	string namestr;
+	bool transmogrify;
+	string tmog;
+	MiscInfo() : transmogrify(false) {}
+};
+
+static const std::unordered_map<string, MiscInfo>& MiscRows() {
+	static std::unordered_map<string, MiscInfo> rows;
+	static bool ready = false;
+	if (ready)
+		return rows;
+	auto add = [&](const string& code, const string& namestr, const string& transmog, const string& tmog) {
+		string c = CodeKey(code);
+		if (c.empty())
+			return;
+		MiscInfo info;
+		info.namestr = TrimField(namestr);
+		string flag = TrimField(transmog);
+		info.transmogrify = flag == "1";
+		info.tmog = CodeKey(tmog);
+		if (info.tmog == "xxx" || info.tmog == "non")
+			info.tmog.clear();
+		rows[c] = info;
+	};
+	std::ifstream in(BH::path + "data\\global\\excel\\Misc.txt", std::ios::binary);
+	if (in) {
+		string header;
+		if (std::getline(in, header)) {
+			if (header.size() >= 3 && (unsigned char)header[0] == 0xEF)
+				header.erase(0, 3);
+			vector<string> cols;
+			string field;
+			std::stringstream hss(header);
+			while (std::getline(hss, field, '\t'))
+				cols.push_back(TrimField(field));
+			int codeCol = -1, nameCol = -1, transCol = -1, typeCol = -1;
+			for (size_t i = 0; i < cols.size(); i++) {
+				if (cols[i] == "code")
+					codeCol = (int)i;
+				else if (cols[i] == "namestr")
+					nameCol = (int)i;
+				else if (cols[i] == "Transmogrify")
+					transCol = (int)i;
+				else if (cols[i] == "TMogType")
+					typeCol = (int)i;
+			}
+			string line;
+			while (codeCol >= 0 && nameCol >= 0 && std::getline(in, line)) {
+				vector<string> cells;
+				std::stringstream fss(line);
+				while (std::getline(fss, field, '\t'))
+					cells.push_back(field);
+				if ((int)cells.size() <= codeCol || (int)cells.size() <= nameCol)
+					continue;
+				string trans = transCol >= 0 && (int)cells.size() > transCol ? cells[transCol] : "";
+				string tmog = typeCol >= 0 && (int)cells.size() > typeCol ? cells[typeCol] : "";
+				add(cells[codeCol], cells[nameCol], trans, tmog);
+			}
+		}
+	}
+	auto misc = MpqDataMap.find("misc");
+	if (misc != MpqDataMap.end() && misc->second) {
+		for (size_t i = 0; i < misc->second->data.size(); i++) {
+			const std::map<string, string>& row = misc->second->data[i];
+			auto code = row.find("code");
+			auto name = row.find("namestr");
+			if (code == row.end() || name == row.end())
+				continue;
+			if (rows.find(CodeKey(code->second)) != rows.end())
+				continue;
+			auto trans = row.find("Transmogrify");
+			auto tmog = row.find("TMogType");
+			add(code->second, name->second, trans == row.end() ? "" : trans->second, tmog == row.end() ? "" : tmog->second);
+		}
+	}
+	if (!rows.empty() || misc != MpqDataMap.end())
+		ready = true;
+	return rows;
+}
+
+static int LineColor(const wstring& line) {
+	if (line.size() >= 3 && line[0] == (wchar_t)0x00FF && line[1] == L'c' && line[2] >= L'0' && line[2] <= L'9')
+		return (int)(line[2] - L'0');
+	return White;
+}
+
+static void SplitDescLines(const wchar_t* text, vector<wstring>& lines, vector<int>& colors) {
+	lines.clear();
+	colors.clear();
+	if (!text)
+		return;
+	const wchar_t* p = text;
+	while (*p && lines.size() < kMaxLines) {
+		const wchar_t* end = p;
+		while (*end && *end != L'\n' && *end != L'\r')
+			end++;
+		if (end > p) {
+			wstring line(p, end);
+			while (!line.empty() && (line.back() == L' ' || line.back() == L'\t'))
+				line.pop_back();
+			if (LineVisible(line)) {
+				lines.push_back(line);
+				colors.push_back(LineColor(line));
+			}
+		}
+		if (*end == L'\r')
+			end++;
+		if (*end == L'\n')
+			end++;
+		if (end == p)
+			break;
+		p = end;
+	}
+}
+
+static bool ReadNamestr(const string& key, vector<wstring>& lines, vector<int>& colors) {
+	if (key.empty())
+		return false;
+	SplitDescLines(LookupSpellText(key.c_str()), lines, colors);
+	return lines.size() >= 2 && lines.size() == colors.size();
+}
+
+static const MiscInfo* FindMisc(UnitAny* item) {
+	ItemText* txt = item ? D2COMMON_GetItemText(item->dwTxtFileNo) : NULL;
+	if (!txt || !txt->szCode[0])
+		return NULL;
+	char code[4] = { txt->szCode[0], txt->szCode[1], txt->szCode[2], 0 };
+	const std::unordered_map<string, MiscInfo>& rows = MiscRows();
+	auto found = rows.find(CodeKey(code));
+	if (found == rows.end())
+		return NULL;
+	return &found->second;
+}
+
+static string LineName(const wstring& line) {
+	return CleanName(ToAnsi(VisibleKey(line)));
+}
+
+static string MultilineItemName(UnitAny* item) {
+	const MiscInfo* row = FindMisc(item);
+	if (!row)
+		return "";
+	vector<wstring> lines;
+	vector<int> colors;
+	if (!ReadNamestr(row->namestr, lines, colors))
+		return "";
+	return LineName(lines.back());
+}
+
+static string MultilineItemLead(UnitAny* item) {
+	const MiscInfo* row = FindMisc(item);
+	if (!row)
+		return "";
+	vector<wstring> lines;
+	vector<int> colors;
+	if (!ReadNamestr(row->namestr, lines, colors))
+		return "";
+	return LineName(lines.front());
+}
+
+static void AddDescLine(LinkedItem& out, const wstring& line, int color) {
+	if (!LineVisible(line) || out.text.size() >= kMaxLines)
+		return;
+	AddLine(out, line, color);
+}
+
+static bool AppendMultilineNamestr(UnitAny* item, LinkedItem& out) {
+	const MiscInfo* row = FindMisc(item);
+	if (!row)
+		return false;
+	vector<wstring> lines;
+	vector<int> colors;
+	if (!ReadNamestr(row->namestr, lines, colors))
+		return false;
+	std::reverse(lines.begin(), lines.end());
+	std::reverse(colors.begin(), colors.end());
+	for (size_t i = 0; i < lines.size() && out.text.size() < kMaxLines; i++)
+		AddDescLine(out, lines[i], colors[i]);
+	if (!row->transmogrify || row->tmog.empty())
+		return true;
+	const std::unordered_map<string, MiscInfo>& rows = MiscRows();
+	auto target = rows.find(row->tmog);
+	if (target == rows.end())
+		return true;
+	vector<wstring> made;
+	vector<int> madeColor;
+	if (!ReadNamestr(target->second.namestr, made, madeColor)) {
+		wchar_t* only = LookupSpellText(target->second.namestr.c_str());
+		if (!only)
+			return true;
+		SplitDescLines(only, made, madeColor);
+	}
+	if (made.empty())
+		return true;
+	std::reverse(made.begin(), made.end());
+	std::reverse(madeColor.begin(), madeColor.end());
+	// The patch string for this phrase was overwritten, so the lookup comes
+	// back as garbage. The inventory tooltip still draws the real words, on
+	// their own line, with the result name under them.
+	AddColored(out, L"Right click to make", White);
+	AddDescLine(out, made[0], madeColor[0]);
+	for (size_t i = 1; i < made.size() && out.text.size() < kMaxLines; i++)
+		AddDescLine(out, made[i], madeColor[i]);
+	return true;
 }
 
 static string MiscCodeName(UnitAny* item) {
@@ -2515,9 +2736,10 @@ static bool RewriteMessage(char* msg, size_t avail, bool slideTail) {
 			StorePart(blob, inside);
 		} else if (decoded) {
 			size_t bracket = s.rfind(']', start);
+			size_t open = string::npos;
 			string inside;
 			if (bracket != string::npos && bracket <= start) {
-				size_t open = s.rfind('[', bracket);
+				open = s.rfind('[', bracket);
 				if (open != string::npos)
 					inside = s.substr(open + 1, bracket - open - 1);
 			}
@@ -2526,6 +2748,23 @@ static bool RewriteMessage(char* msg, size_t avail, bool slideTail) {
 				uint32_t id = TakeId();
 				Remember(id, item);
 				BindLabel(inside, id);
+			}
+			// The color byte cannot ride on the outgoing chat, so it is painted
+			// onto the line that comes back. The game then draws it.
+			if (open != string::npos && !item.color.empty() && (open < 3 || (unsigned char)s[open - 3] != 0xFF || s[open - 2] != 'c')) {
+				int color = item.color[0];
+				if (color < White || color > Yellow)
+					color = White;
+				string openCode;
+				openCode.push_back((char)0xFF);
+				openCode.push_back('c');
+				openCode.push_back((char)('0' + color));
+				string closeCode;
+				closeCode.push_back((char)0xFF);
+				closeCode.push_back('c');
+				closeCode.push_back('0');
+				s.insert(bracket + 1, closeCode);
+				s.insert(open, openCode);
 			}
 		}
 		changed = true;
@@ -2685,14 +2924,18 @@ bool ItemLink_Backspace() {
 	size_t caret = caretPtr ? (size_t)*caretPtr : n;
 	if (caret > n)
 		caret = n;
-	if (caret == 0 || buf[caret - 1] != L']')
+	// The colored link is ÿcX[Name]ÿc0, so the caret sits on the reset code.
+	size_t bracketEnd = caret;
+	if (caret >= 4 && buf[caret - 3] == (wchar_t)0x00FF && buf[caret - 2] == L'c' && buf[caret - 4] == L']')
+		bracketEnd = caret - 3;
+	if (bracketEnd == 0 || buf[bracketEnd - 1] != L']')
 		return false;
-	size_t open = caret - 1;
+	size_t open = bracketEnd - 1;
 	while (open > 0 && buf[open] != L'[')
 		open--;
 	if (buf[open] != L'[')
 		return false;
-	wstring token(buf + open, buf + caret);
+	wstring token(buf + open, buf + bracketEnd);
 	bool matched = false;
 	LockItems();
 	for (size_t i = 0; i < gPending.size(); ) {
@@ -2709,6 +2952,8 @@ bool ItemLink_Backspace() {
 	if (!matched)
 		return false;
 	size_t start = open;
+	if (start >= 3 && buf[start - 3] == (wchar_t)0x00FF && buf[start - 2] == L'c')
+		start -= 3;
 	if (start > 0 && buf[start - 1] == L' ')
 		start--;
 	size_t tail = n - caret;
@@ -2831,11 +3076,13 @@ static void QueueLink(UnitAny* item) {
 		uint32_t id = TakeId();
 		Remember(id, tip);
 		BindLabel(label, id);
-		wstring shown = BracketLabel(label);
+		wstring token = BracketLabel(label);
+		int color = QualityColor((uint8_t)item->pItemData->dwQuality);
+		wstring shown = GetColorCode(color) + token + GetColorCode(White);
 		LockItems();
 		gPending.clear();
 		gRest.clear();
-		gPending.push_back(PendingLink{ shown, parts[0] });
+		gPending.push_back(PendingLink{ token, parts[0], color });
 		for (size_t i = 1; i < parts.size(); i++)
 			gRest.push_back(parts[i]);
 		UnlockItems();
@@ -2871,10 +3118,49 @@ static bool ReadIdW(const wchar_t* s, size_t n, size_t pos, uint32_t* id, size_t
 	return true;
 }
 
+// ÿc in the chat box is fine. The same byte on an outgoing chat line is dropped,
+// so the box keeps the color and the packet is sent without it.
+static bool StripWideColors(wstring& s) {
+	bool removed = false;
+	wstring out;
+	out.reserve(s.size());
+	for (size_t i = 0; i < s.size();) {
+		if (s[i] == (wchar_t)0x00FF && i + 2 < s.size() && s[i + 1] == L'c') {
+			i += 3;
+			removed = true;
+			continue;
+		}
+		out.push_back(s[i]);
+		i++;
+	}
+	if (removed)
+		s.swap(out);
+	return removed;
+}
+
+static bool StripAnsiColors(string& s) {
+	bool removed = false;
+	string out;
+	out.reserve(s.size());
+	for (size_t i = 0; i < s.size();) {
+		unsigned char c = (unsigned char)s[i];
+		if (c == 0xFF && i + 2 < s.size() && s[i + 1] == 'c') {
+			i += 3;
+			removed = true;
+			continue;
+		}
+		out.push_back(s[i]);
+		i++;
+	}
+	if (removed)
+		s.swap(out);
+	return removed;
+}
+
 void ItemLink_ExpandOutgoing(wchar_t* msg, char* packet) {
 	// The game already turned the chat box into the packet before this hook.
-	// Color codes never make it into that packet, so the box only holds [Name]
-	// and the blob is written onto the packet here.
+	// Color codes in that box must not be copied onto the packet: a line that
+	// starts with the color byte is dropped and never shows up.
 	if (!msg || !msg[0] || !packet)
 		return;
 	if (packet[0] != 0x14 && packet[0] != 0x15)
@@ -2893,28 +3179,29 @@ void ItemLink_ExpandOutgoing(wchar_t* msg, char* packet) {
 	while (n < 255 && msg[n])
 		n++;
 	wstring s(msg, n);
-	size_t search = 0;
-	bool changed = false;
+	bool changed = StripWideColors(s);
 	wstring followBefore, followToken;
+	bool queued = false;
 	for (size_t i = 0; i < pending.size(); i++) {
-		size_t pos = s.find(pending[i].token, search);
+		size_t pos = s.find(pending[i].token);
 		if (pos == wstring::npos)
 			continue;
 		wstring payload = L"(#" + ToWide(pending[i].blob) + L")";
 		if (s.size() + payload.size() >= cap) {
 			PrintText(Red, "Item link is too long for chat.");
-			continue;
+			break;
 		}
 		followBefore = s.substr(0, pos);
 		followToken = pending[i].token;
-		size_t at = pos + pending[i].token.size();
-		s.insert(at, payload);
+		s.insert(pos + pending[i].token.size(), payload);
 		changed = true;
+		queued = true;
 		break;
 	}
 	if (!changed)
 		return;
-	QueueFollowUps(followBefore, followToken, 1, packet[0], packet[1], packet[2]);
+	if (queued)
+		QueueFollowUps(followBefore, followToken, 1, packet[0], packet[1], packet[2]);
 
 	char ansi[256];
 	int wrote = WideCharToMultiByte(CP_ACP, 0, s.c_str(), -1, ansi, (int)cap, NULL, NULL);
@@ -3454,28 +3741,30 @@ static void InsertPendingBlob(char* text, size_t cap) {
 		return;
 	}
 
+	string body(text, len);
+	StripAnsiColors(body);
 	bool inserted = false;
 	wstring followBefore, followToken;
 	for (size_t i = 0; i < pending.size(); i++) {
 		string token = ToAnsi(pending[i].token);
 		if (token.empty())
 			continue;
-		char* at = strstr(text, token.c_str());
-		if (!at)
+		size_t at = body.find(token);
+		if (at == string::npos)
 			continue;
 		string payload = "(#" + pending[i].blob + ")";
-		size_t atPos = (size_t)(at - text) + token.size();
-		if (len + payload.size() >= cap) {
+		if (body.size() + payload.size() >= cap) {
 			PrintText(Red, "Item link is too long for a whisper.");
 			break;
 		}
-		followBefore = ToWide(string(text, at));
+		followBefore = ToWide(body.substr(0, at));
 		followToken = pending[i].token;
-		memmove(text + atPos + payload.size(), text + atPos, len - atPos + 1);
-		memcpy(text + atPos, payload.c_str(), payload.size());
+		body.insert(at + token.size(), payload);
 		inserted = true;
 		break;
 	}
+	if (body.size() < cap && body.size() != len)
+		memcpy(text, body.c_str(), body.size() + 1);
 	if (inserted)
 		QueueFollowUps(followBefore, followToken, 2, 0, 0, 0);
 	if (!inserted) {
@@ -3510,6 +3799,174 @@ static void __declspec(naked) WhisperSend_Hook() {
 		sub esp, 0x430
 		jmp dword ptr [gWhisperReturn]
 	}
+}
+
+// The chat log draws one wide string. Color bytes on the packet do not survive
+// into that string, so a known [Item] is colored here, in the line about to be drawn.
+static int KnownLabelColor(const string& label) {
+	uint32_t id = 0;
+	if (!LookupLabel(label, &id))
+		return -1;
+	LinkedItem item;
+	if (!Lookup(id, item) || item.color.empty())
+		return -1;
+	int color = item.color[0];
+	if (color < White || color > Yellow)
+		color = White;
+	return color;
+}
+
+// DrawText accepts a color index below 13. Dark green (the *chat1 whisper
+// color) is 10, which is the character after '9'.
+static int ClampPaintColor(int color) {
+	if (color < White || color > 12)
+		return White;
+	return color;
+}
+
+static wchar_t ColorDigit(int color) {
+	return (wchar_t)(L'0' + ClampPaintColor(color));
+}
+
+static bool ReadColorCode(const wchar_t* text, size_t at, size_t len, int* color) {
+	if (!text || !color || at + 2 >= len)
+		return false;
+	if (text[at] != (wchar_t)0x00FF || text[at + 1] != L'c')
+		return false;
+	int c = (int)text[at + 2] - (int)L'0';
+	if (c < White || c > 12)
+		return false;
+	*color = c;
+	return true;
+}
+
+// A whisper line is drawn in one color, and that color code often sits
+// directly in front of [Item]. That is not the item color. Replace it.
+static void PaintChatLine(wchar_t* text, int restore, size_t cap) {
+	if (!text || !text[0] || cap < 8)
+		return;
+	restore = ClampPaintColor(restore);
+	size_t limit = cap - 1;
+	if (limit > 400)
+		limit = 400;
+	size_t len = 0;
+	while (len < limit && text[len])
+		len++;
+	if (len == 0 || text[len] != 0)
+		return;
+
+	for (size_t i = 0; i < len; i++) {
+		if (text[i] != L'[')
+			continue;
+		size_t close = i + 1;
+		while (close < len && text[close] != L']' && text[close] != L'[')
+			close++;
+		if (close >= len || text[close] != L']')
+			continue;
+		int color = KnownLabelColor(ToAnsi(wstring(text + i + 1, text + close)));
+		if (color < 0)
+			continue;
+		color = ClampPaintColor(color);
+
+		int existing = -1;
+		bool hasOpen = i >= 3 && ReadColorCode(text, i - 3, len, &existing);
+		int reset = -1;
+		bool hasReset = ReadColorCode(text, close + 1, len, &reset);
+
+		if (hasOpen && existing == color) {
+			// Leave a green chat1 line green after the item. A later pass
+			// uses white as the fallback and must not wipe that.
+			if (restore != White && hasReset && reset != restore)
+				text[close + 3] = ColorDigit(restore);
+			return;
+		}
+		if (hasOpen && existing != color)
+			text[i - 1] = ColorDigit(color);
+		if (hasReset && reset != restore)
+			text[close + 3] = ColorDigit(restore);
+		if (hasOpen && hasReset)
+			return;
+
+		bool needOpen = !hasOpen;
+		bool needReset = !hasReset && close + 1 < len;
+		size_t extra = (needOpen ? 3 : 0) + (needReset ? 3 : 0);
+		if (extra == 0)
+			return;
+		if (len + extra >= cap || len + extra >= 400)
+			return;
+
+		wchar_t tmp[416];
+		size_t n = 0;
+		for (size_t c = 0; c < len; c++) {
+			if (needOpen && c == i) {
+				tmp[n++] = (wchar_t)0x00FF;
+				tmp[n++] = L'c';
+				tmp[n++] = ColorDigit(color);
+			}
+			tmp[n++] = text[c];
+			if (needReset && c == close) {
+				tmp[n++] = (wchar_t)0x00FF;
+				tmp[n++] = L'c';
+				tmp[n++] = ColorDigit(restore);
+			}
+		}
+		tmp[n] = 0;
+		memcpy(text, tmp, (n + 1) * sizeof(wchar_t));
+		return;
+	}
+}
+
+void ItemLink_PaintChatText(wchar_t* text, int restoreColor, size_t cap) {
+	PaintChatLine(text, restoreColor, cap);
+}
+
+static void __fastcall PaintChatLineFromGame(wchar_t* text) {
+	// In-game chat already uses white for the message body.
+	PaintChatLine(text, White, 240);
+}
+
+static void __declspec(naked) ChatPrint_Hook() {
+	__asm {
+		pushad
+		mov ecx, [esp + 0x24]
+		call PaintChatLineFromGame
+		popad
+		sub esp, 0x14
+		push ebx
+		push ebp
+		jmp dword ptr [gChatPrintReturn]
+	}
+}
+
+static void InstallChatPrintHook() {
+	if (gChatPrintSite)
+		return;
+	if (D2Version::GetGameVersionID() != VERSION_113c)
+		return;
+	BYTE* fn = (BYTE*)Patch::GetDllOffset(D2CLIENT, 0x7D850);
+	if (!fn)
+		return;
+	if (fn[0] != 0x83 || fn[1] != 0xEC || fn[2] != 0x14 || fn[3] != 0x53 || fn[4] != 0x55)
+		return;
+	gChatPrintReturn = (DWORD)(fn + 5);
+	DWORD old = 0;
+	VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old);
+	fn[0] = 0xE9;
+	*(DWORD*)(fn + 1) = (DWORD)ChatPrint_Hook - (DWORD)(fn + 5);
+	VirtualProtect(fn, 5, old, &old);
+	gChatPrintSite = fn;
+}
+
+static void RemoveChatPrintHook() {
+	if (!gChatPrintSite)
+		return;
+	BYTE bytes[5] = { 0x83, 0xEC, 0x14, 0x53, 0x55 };
+	DWORD old = 0;
+	VirtualProtect(gChatPrintSite, 5, PAGE_EXECUTE_READWRITE, &old);
+	memcpy(gChatPrintSite, bytes, 5);
+	VirtualProtect(gChatPrintSite, 5, old, &old);
+	gChatPrintSite = NULL;
+	gChatPrintReturn = 0;
 }
 
 static void InstallWhisperHook() {
@@ -3597,11 +4054,13 @@ void ItemLink::OnLoad() {
 	// and this DLL is loaded from that init. An E9 on the thunk makes that read fail.
 	InstallWhisperHook();
 	InstallCommandHook();
+	InstallChatPrintHook();
 }
 
 void ItemLink::OnUnload() {
 	RemoveCommandHook();
 	RemoveWhisperHook();
+	RemoveChatPrintHook();
 	RemoveDrawHook();
 	if (gLockReady) {
 		DeleteCriticalSection(&gLock);
@@ -3652,7 +4111,7 @@ void ItemLink::OnLoop() {
 		if (!gFollow.empty() && gPending.empty()) {
 			next = gFollow.front();
 			gFollow.pop_front();
-			gPending.push_back(PendingLink{ next.token, next.blob });
+			gPending.push_back(PendingLink{ next.token, next.blob, -1 });
 			send = true;
 		}
 		UnlockItems();

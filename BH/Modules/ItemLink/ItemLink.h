@@ -36,3 +36,7 @@ bool ItemLink_FilterWhisperText(char* text);
 // caret is sitting against it, and forgets that link. Returns true when the
 // key should not also delete one more character.
 bool ItemLink_Backspace();
+
+// Color a known [Item] in a wide chat line and put the text after it back to
+// restoreColor. cap is the wchar capacity of text, including the null.
+void ItemLink_PaintChatText(wchar_t* text, int restoreColor, size_t cap);

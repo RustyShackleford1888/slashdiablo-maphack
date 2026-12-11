@@ -16,8 +16,11 @@ void Print(DWORD color, char* format, ...) {
 	vsprintf_s(str, len, format, vaArgs);
 	va_end(vaArgs);
 
-	wchar_t* wstr = new wchar_t[len];
-	MultiByteToWideChar(CODE_PAGE, 0, str, -1, wstr, len);
+	size_t cap = (size_t)len + 16;
+	wchar_t* wstr = new wchar_t[cap];
+	memset(wstr, 0, cap * sizeof(wchar_t));
+	MultiByteToWideChar(CODE_PAGE, 0, str, -1, wstr, (int)cap);
+	ItemLink_PaintChatText(wstr, (int)color, cap);
 	D2CLIENT_PrintGameString(wstr, color);
 	delete[] wstr;
 
@@ -68,11 +71,16 @@ void ChatColor::OnChatPacketRecv(BYTE* packet, bool* block) {
 			}
 			UpdateInGame();
 			if (replace && inGame) {
-				*block = true;
-				// ItemLink removes the blob first. A //c follow-up is
-				// "*chat1 | [Name] continued" plus the blob, and is not drawn.
-				if (!ItemLink_FilterWhisperText(const_cast<char*>(message)))
+				// The chatbot forwards with /f m. That path already keeps the
+				// item color. A solid whisper color paints over it, so a
+				// message that still has a link is left for the game to draw.
+				bool linked = message && (strstr(message, "(#") || strstr(message, "{#"));
+				if (ItemLink_FilterWhisperText(const_cast<char*>(message)))
+					*block = true;
+				else if (!linked) {
+					*block = true;
 					Print(color, "%s | %s", from, message);
+				}
 			}
 		}
 	}
