@@ -186,6 +186,10 @@ VARPTR(D2CLIENT, CursorHoverY, DWORD, 0xE0EBC, 0xEE4B0)
 
 VARPTR(D2CLIENT, MouseX, DWORD, 0x11B828, 0x11C950)
 VARPTR(D2CLIENT, MouseY, DWORD, 0x11B824, 0x11C94C)
+// Escape-menu page. Header count is +0, controls are stride 0x550, name at +0xC.
+// 1.13c only; 1.13d is unused (0).
+VARPTR(D2CLIENT, EscMenuHeader, DWORD, 0x11C05C, 0)
+VARPTR(D2CLIENT, EscMenuList, DWORD, 0x11C060, 0)
 
 VARPTR(D2CLIENT, MouseOffsetY, int, 0x11995C, 0x106840)
 VARPTR(D2CLIENT, MouseOffsetX, int, 0x119960, 0x106844)

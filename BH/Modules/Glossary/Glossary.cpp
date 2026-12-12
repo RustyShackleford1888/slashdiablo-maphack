@@ -1,5 +1,6 @@
 #include "Glossary.h"
 #include "../../BH.h"
+#include "../../D2Version.h"
 #include "../../D2Intercepts.h"
 #include "../../D2Handlers.h"
 #include "../../D2Stubs.h"
@@ -27,6 +28,31 @@ bool Glossary::IsEscMenuOpen() {
     return D2CLIENT_GetUIState(UI_ESCMENU_MAIN) != 0;
 }
 
+// The menu flag stays set on Video, Sound, and the other pages. The first
+// page is the one that still lists Return to Game.
+bool Glossary::IsRootEscMenu() {
+    if (D2Version::GetGameVersionID() != VERSION_113c)
+        return true;
+
+    __try {
+        DWORD header = *p_D2CLIENT_EscMenuHeader;
+        DWORD list = *p_D2CLIENT_EscMenuList;
+        if (header == 0 || list == 0)
+            return false;
+        int count = *(int*)header;
+        if (count < 1 || count > 12)
+            return false;
+        for (int i = 0; i < count; ++i) {
+            const char* name = (const char*)(list + i * 0x550 + 0xC);
+            if (memcmp(name, "ReturnToGame", 12) == 0 && name[12] == 0)
+                return true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
 // Check if mouse cursor is within the specified rectangle
 bool Glossary::IsMouseInRect(int x, int y, int w, int h) {
     int mouseX = *p_D2CLIENT_MouseX;
@@ -46,7 +72,7 @@ int Glossary::GetTextWidth(const wchar_t* text, int font) {
 
 // Draw the Glossary menu option
 void Glossary::DrawGlossaryOption() {
-    if (!IsEscMenuOpen()) {
+    if (!IsEscMenuOpen() || !IsRootEscMenu()) {
         return;
     }
 
@@ -421,7 +447,7 @@ void Glossary::OnLeftClick(bool up, unsigned int x, unsigned int y, bool* block)
     }
     
     // Handle escape menu Glossary option click
-    if (!up || !IsEscMenuOpen()) {
+    if (!up || !IsEscMenuOpen() || !IsRootEscMenu()) {
         return;
     }
 

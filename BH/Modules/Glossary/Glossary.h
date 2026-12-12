@@ -52,6 +52,7 @@ private:
     unsigned int glossaryKey;
     
     static bool IsEscMenuOpen();
+    static bool IsRootEscMenu();
     static bool IsMouseInRect(int x, int y, int w, int h);
     static int GetTextWidth(const wchar_t* text, int font);
     static void DrawGlossaryOption();
