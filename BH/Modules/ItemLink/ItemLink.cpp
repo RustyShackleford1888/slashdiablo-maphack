@@ -2641,7 +2641,7 @@ static bool IsContinuedText(const char* msg) {
 	return (prev < 'A' || prev > 'Z') && (prev < 'a' || prev > 'z');
 }
 
-static bool RewriteMessage(char* msg, size_t avail = 0, bool slideTail = false);
+static bool RewriteMessage(char* msg, size_t avail = 0, bool slideTail = false, bool paintColor = false);
 
 // A relay sometimes ends the text at '(' and leaves "#data)" after that null.
 // Pull it back onto the line so the chunk can still be joined.
@@ -2690,7 +2690,7 @@ static bool SalvageBlob(char* text) {
 	return RewriteMessage(text);
 }
 
-static bool RewriteMessage(char* msg, size_t avail, bool slideTail) {
+static bool RewriteMessage(char* msg, size_t avail, bool slideTail, bool paintColor) {
 	if (!msg)
 		return false;
 	size_t cap = 0;
@@ -2749,9 +2749,11 @@ static bool RewriteMessage(char* msg, size_t avail, bool slideTail) {
 				Remember(id, item);
 				BindLabel(inside, id);
 			}
-			// The color byte cannot ride on the outgoing chat, so it is painted
-			// onto the line that comes back. The game then draws it.
-			if (open != string::npos && !item.color.empty() && (open < 3 || (unsigned char)s[open - 3] != 0xFF || s[open - 2] != 'c')) {
+			// In-game chat keeps a color byte. A realm line (//c, /f m, /w) is
+			// decoded as UTF-8, and that byte makes the decoder drop the rest
+			// of the line, including the item name. Those lines are colored
+			// later, when the game draws them.
+			if (paintColor && open != string::npos && !item.color.empty() && (open < 3 || (unsigned char)s[open - 3] != 0xFF || s[open - 2] != 'c')) {
 				int color = item.color[0];
 				if (color < White || color > Yellow)
 					color = White;
@@ -2798,7 +2800,7 @@ bool ItemLink_PrepareGameChat(BYTE* packet, DWORD size) {
 	if (msgOff >= size)
 		return false;
 	char* msg = (char*)packet + msgOff;
-	if (!RewriteMessage(msg, size - msgOff, true))
+	if (!RewriteMessage(msg, size - msgOff, true, true))
 		return false;
 	return IsContinuedText(msg);
 }
@@ -3938,15 +3940,19 @@ void ItemLink_PaintChatText(wchar_t* text, int restoreColor, size_t cap) {
 	PaintChatLine(text, restoreColor, cap);
 }
 
-static void __fastcall PaintChatLineFromGame(wchar_t* text) {
-	// In-game chat already uses white for the message body.
-	PaintChatLine(text, White, 240);
+static void __fastcall PaintChatLineFromGame(wchar_t* text, int color) {
+	// Realm lines arrive without a color byte. Use the color this print
+	// was given so the text after the item stays a whisper color.
+	if (color < White || color > 12)
+		color = White;
+	PaintChatLine(text, color, 240);
 }
 
 static void __declspec(naked) ChatPrint_Hook() {
 	__asm {
 		pushad
 		mov ecx, [esp + 0x24]
+		mov edx, [esp + 0x28]
 		call PaintChatLineFromGame
 		popad
 		sub esp, 0x14
