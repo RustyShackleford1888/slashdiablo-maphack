@@ -3263,12 +3263,18 @@ static int RecordLine(const wchar_t* str, int x, int y, int wrapWidth) {
 		return 0;
 	gNoteDepth++;
 	int len = WcsLenSafe(str, 512);
-	int full = VisibleWidth(str, len);
+	// Ground labels and other single-line draws do not need a width. Measuring
+	// them calls GetTextWidth from inside DrawText, once per item, which stalls
+	// the game while the show-items key is held.
+	int full = 0;
 	int rows = 1;
-	if (full <= 0)
-		rows = 0;
-	else if (wrapWidth > 0 && full > wrapWidth)
-		rows = (full + wrapWidth - 1) / wrapWidth;
+	if (wrapWidth > 0) {
+		full = VisibleWidth(str, len);
+		if (full <= 0)
+			rows = 0;
+		else if (full > wrapWidth)
+			rows = (full + wrapWidth - 1) / wrapWidth;
+	}
 
 	for (int i = 0; i < len; i++) {
 		if (str[i] != L'[')
@@ -3325,6 +3331,18 @@ static int RecordLine(const wchar_t* str, int x, int y, int wrapWidth) {
 }
 
 void __cdecl ItemLink_NoteDraw(const wchar_t* str, int x, int y) {
+	if (!str || !str[0])
+		return;
+	// Show-items draws one label per drop. Links are the only draws that need a hit box.
+	bool bracket = false;
+	for (int i = 0; i < 512 && str[i]; i++) {
+		if (str[i] == L'[') {
+			bracket = true;
+			break;
+		}
+	}
+	if (!bracket)
+		return;
 	RecordLine(str, x, y, 0);
 }
 
