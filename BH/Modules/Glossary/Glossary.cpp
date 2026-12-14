@@ -1,6 +1,7 @@
 #include "Glossary.h"
 #include "../../BH.h"
 #include "../../D2Version.h"
+#include "../../D2Helpers.h"
 #include "../../D2Intercepts.h"
 #include "../../D2Handlers.h"
 #include "../../D2Stubs.h"
@@ -28,37 +29,78 @@ bool Glossary::IsEscMenuOpen() {
     return D2CLIENT_GetUIState(UI_ESCMENU_MAIN) != 0;
 }
 
-// The menu flag stays set on Video, Sound, and the other pages. The first
-// page is the one that still lists Return to Game.
-bool Glossary::IsRootEscMenu() {
-    if (D2Version::GetGameVersionID() != VERSION_113c)
-        return true;
+// Root page tables in D2Client. The three stock rows are copied after a
+// Glossary entry so the menu's own cursor, keyboard, and click path own it.
+static const int kMenuStride = 0x550;
+static BYTE gMenuHeader[0x18];
+static BYTE gMenuList[4 * kMenuStride];
+static bool gMenuReady = false;
+static CellFile* gBlankCell = nullptr;
 
-    __try {
-        DWORD header = *p_D2CLIENT_EscMenuHeader;
-        DWORD list = *p_D2CLIENT_EscMenuList;
-        if (header == 0 || list == 0)
-            return false;
-        int count = *(int*)header;
-        if (count < 1 || count > 12)
-            return false;
-        for (int i = 0; i < count; ++i) {
-            const char* name = (const char*)(list + i * 0x550 + 0xC);
-            if (memcmp(name, "ReturnToGame", 12) == 0 && name[12] == 0)
-                return true;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return false;
+BOOL __fastcall Glossary::OnMenuPress(void*, void*) {
+    Glossary* glossary = (Glossary*)BH::moduleManager->Get("glossary");
+    if (glossary)
+        glossary->OnGlossaryClick();
+    return TRUE;
 }
 
-// Check if mouse cursor is within the specified rectangle
-bool Glossary::IsMouseInRect(int x, int y, int w, int h) {
-    int mouseX = *p_D2CLIENT_MouseX;
-    int mouseY = *p_D2CLIENT_MouseY;
-    return mouseX >= x && mouseX <= x + w &&
-           mouseY >= y && mouseY <= y + h;
+void Glossary::EnsureRootMenu() {
+    if (D2Version::GetGameVersionID() != VERSION_113c)
+        return;
+    DWORD origHeader = (DWORD)Patch::GetDllOffset(D2CLIENT, 0xE2AC0);
+    DWORD origList = (DWORD)Patch::GetDllOffset(D2CLIENT, 0xE2AD8);
+    DWORD current = *p_D2CLIENT_EscMenuHeader;
+    if (current != origHeader && current != (DWORD)gMenuHeader)
+        return;
+
+    // Options.dc6 is loaded again each game. The previous game's cell is
+    // already freed, so wait until this game's art is in the stock row.
+    if (*(DWORD*)(origList + 0x53C) == 0)
+        return;
+
+    if (!gBlankCell) {
+        BYTE pixel[4] = {};
+        gBlankCell = InitCellFile(LoadBmpCellFile(pixel, 1, 1));
+        if (!gBlankCell)
+            return;
+    }
+    if (!gMenuReady) {
+        memcpy(gMenuHeader, (void*)origHeader, sizeof(gMenuHeader));
+        *(DWORD*)gMenuHeader = 4;
+        memset(gMenuList, 0, sizeof(gMenuList));
+        memcpy(gMenuList + kMenuStride, (void*)origList, 3 * kMenuStride);
+        memcpy(gMenuList + 0xC, "Glossary", 9);
+        *(DWORD*)(gMenuList + 0x114) = (DWORD)&Glossary::OnMenuPress;
+        *(DWORD*)(gMenuList + 0x53C) = (DWORD)gBlankCell;
+        gMenuReady = true;
+    }
+    if (current == origHeader) {
+        DWORD index = *p_D2CLIENT_EscMenuIndex;
+        if (index < 3)
+            *p_D2CLIENT_EscMenuIndex = index + 1;
+    }
+    *p_D2CLIENT_EscMenuHeader = (DWORD)gMenuHeader;
+    *p_D2CLIENT_EscMenuList = (DWORD)gMenuList;
+}
+
+static void RestoreRootMenu() {
+    if (D2Version::GetGameVersionID() != VERSION_113c)
+        return;
+    if (*p_D2CLIENT_EscMenuHeader == (DWORD)gMenuHeader) {
+        *p_D2CLIENT_EscMenuHeader = (DWORD)Patch::GetDllOffset(D2CLIENT, 0xE2AC0);
+        *p_D2CLIENT_EscMenuList = (DWORD)Patch::GetDllOffset(D2CLIENT, 0xE2AD8);
+    }
+    *(int*)(gMenuList + 8) = 0;
+}
+
+void Glossary::OnLoop() {
+    if (!D2CLIENT_GetPlayerUnit())
+        return;
+    if (!IsEscMenuOpen()) {
+        RestoreRootMenu();
+        return;
+    }
+    EnsureRootMenu();
 }
 
 // Get text width for click detection
@@ -70,49 +112,22 @@ int Glossary::GetTextWidth(const wchar_t* text, int font) {
     return (int)width;
 }
 
-// Draw the Glossary menu option
+// The stock rows are font-42 cells ("OPTIONS", "SAVE AND EXIT GAME",
+// "RETURN TO GAME"). This entry is the same face, on the row the menu
+// laid out above Options.
 void Glossary::DrawGlossaryOption() {
-    if (!IsEscMenuOpen() || !IsRootEscMenu()) {
+    if (!IsEscMenuOpen() || !gMenuReady || *p_D2CLIENT_EscMenuHeader != (DWORD)gMenuHeader)
         return;
-    }
-
-    // Use font 3 (24px height) for larger text, matching escape menu options better
-    // Font heights: {10,11,18,24,10,13,7,13,10,12,8,8,7,12}
+    int stored = *(int*)(gMenuList + 8);
+    if (stored <= 0)
+        return;
+    int extra = *(int*)(gMenuHeader + 8);
     const int MENU_FONT = 3;
-    const int fontHeight = 24;  // Font 3 height
-    
-    // Center horizontally on screen
-    int screenCenterX = *p_D2CLIENT_ScreenSizeX / 2;
-    
-    // Set font size before drawing
+    const wchar_t* label = L"GLOSSARY";
     DWORD oldFont = D2WIN_SetTextSize(MENU_FONT);
-    
-    // Get text width for centering and click detection
-    int textWidth = GetTextWidth(L"GLOSSARY", MENU_FONT);
-    
-    // Calculate centered text X position
-    int textX = screenCenterX - (textWidth / 2);
-    
-    // Calculate clickable rectangle (centered around text)
-    // Text is drawn at MENU_Y + fontHeight, so check hover at that Y position
-    int textY = MENU_Y + fontHeight;
-    int clickX = textX;
-    int clickW = textWidth;
-    int clickY = textY - fontHeight;  // Start from top of text area
-    int clickH = fontHeight;  // Height of text
-    
-    // Check if mouse is hovering over the option (use actual text drawing position)
-    bool isHovered = IsMouseInRect(clickX, clickY, clickW, clickH);
-    
-    // Use Gold color to match other escape menu options, White when hovered
-    DWORD color = isHovered ? White : Gold;
-    
-    // Use DrawText (no background) and center manually
-    // DrawText parameters: (text, xPos, yPos, color, dwUnk)
-    // yPos should account for font height
-    D2WIN_DrawText(L"GLOSSARY", textX, textY, color, 0);
-    
-    // Restore original font size
+    int textWidth = GetTextWidth(label, MENU_FONT);
+    int textX = *p_D2CLIENT_ScreenSizeX / 2 - (textWidth / 2);
+    D2WIN_DrawText(label, textX, stored + extra, Gold, 0);
     D2WIN_SetTextSize(oldFont);
 }
 
@@ -182,7 +197,9 @@ void Glossary::OnGlossaryClick() {
         return;
     }
     
-    // Close the escape menu before opening the glossary
+    // Close the escape menu before opening the glossary. Drop the extra
+    // row first so its label is not drawn on the next frame.
+    RestoreRootMenu();
     if (D2CLIENT_GetUIState(UI_ESCMENU_MAIN) != 0) {
         D2CLIENT_SetUIVar(UI_ESCMENU_MAIN, 1, 0);
     }
@@ -234,6 +251,14 @@ void Glossary::OnGlossaryClick() {
 
 void Glossary::LoadConfig() {
     BH::config->ReadKey("Glossary Toggle", "None", glossaryKey);
+}
+
+void Glossary::OnGameExit() {
+    // D2CMP frees menu cells when the game ends. Drop the cached row so the
+    // next game copies the new cells instead of drawing the freed ones.
+    gBlankCell = nullptr;
+    gMenuReady = false;
+    RestoreRootMenu();
 }
 
 void Glossary::OnLoad() {
@@ -444,24 +469,6 @@ void Glossary::OnLeftClick(bool up, unsigned int x, unsigned int y, bool* block)
             CenterGlossaryWindow();
             glossaryUI->Unlock();
         }
-    }
-    
-    // Handle escape menu Glossary option click
-    if (!up || !IsEscMenuOpen() || !IsRootEscMenu()) {
-        return;
-    }
-
-    // Calculate centered text position and width for click detection
-    const int MENU_FONT = 3;
-    int screenCenterX = *p_D2CLIENT_ScreenSizeX / 2;
-    int textWidth = GetTextWidth(L"GLOSSARY", MENU_FONT);
-    int clickX = screenCenterX - (textWidth / 2);
-    int clickW = textWidth;
-
-    // Check if the click is within the Glossary option rectangle
-    if (IsMouseInRect(clickX, MENU_Y, clickW, MENU_HEIGHT)) {
-        OnGlossaryClick();
-        *block = true;  // Block the click from being processed by the game
     }
 }
 

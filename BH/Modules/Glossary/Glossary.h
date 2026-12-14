@@ -11,10 +11,6 @@
 
 class Glossary : public Module {
 private:
-    // Menu option Y position (centered horizontally, positioned closer to other options)
-    static const int MENU_Y = 100;
-    static const int MENU_HEIGHT = 20;  // Height for click detection (font 3 is 24px, add 6px margin)
-    
     // Thread safety for data access
     CRITICAL_SECTION dataCrit;
     
@@ -52,9 +48,9 @@ private:
     unsigned int glossaryKey;
     
     static bool IsEscMenuOpen();
-    static bool IsRootEscMenu();
-    static bool IsMouseInRect(int x, int y, int w, int h);
     static int GetTextWidth(const wchar_t* text, int font);
+    static BOOL __fastcall OnMenuPress(void* entry, void* msg);
+    static void EnsureRootMenu();
     static void DrawGlossaryOption();
     void InitializeUI();
     void CenterGlossaryWindow();
@@ -98,7 +94,9 @@ public:
 
     void OnLoad();
     void OnUnload();
+    void OnGameExit();
     void LoadConfig();
+    void OnLoop();
     void OnDraw();
     void OnKey(bool up, BYTE key, LPARAM lParam, bool* block);
     void OnLeftClick(bool up, unsigned int x, unsigned int y, bool* block);
