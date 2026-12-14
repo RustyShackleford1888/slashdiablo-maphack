@@ -27,6 +27,8 @@ struct Hands {
 	bool occL;
 	bool twoR;
 	bool twoL;
+	bool throwR;
+	bool throwL;
 };
 
 struct AtkOut {
@@ -161,7 +163,20 @@ enum SkillKind {
 	SK_DTHROW,
 	SK_CLAW,
 	SK_WW,
-	SK_FERAL
+	SK_FERAL,
+	SK_SEQ
+};
+
+// One-hit sequences from the 1.13c sequence dump. Sacrifice is the only one
+// that uses attack rate. The others play at the plain rate of 100.
+enum SeqId {
+	SEQ_NONE = 0,
+	SEQ_SAC,
+	SEQ_CHARGE,
+	SEQ_LEAP,
+	SEQ_LEAPATK,
+	SEQ_BLADE,
+	SEQ_FLIGHT
 };
 
 static int EiasOf(int ias) {
@@ -195,12 +210,37 @@ static int CalcWepOf(int wc) {
 	return map[wc];
 }
 
+static bool IsThrowCode(DWORD code) {
+	switch (code & 0x00FFFFFF) {
+	case 0x736A31: // 1js
+	case 0x746A31: // 1jt
+	case 0x737331: // 1ss
+	case 0x747331: // 1st
+		return true;
+	default:
+		return false;
+	}
+}
+
 static SkillKind KindForSkill(int id) {
 	switch (id) {
 	case 2: return SK_THROW;
+	case 15: // Poison Javelin
+	case 20: // Lightning Bolt
+	case 25: // Plague Javelin
+	case 35: // Lightning Fury
+	case 131: // Ethereal Throw
+		return SK_THROW;
 	case 10: return SK_JAB;
 	case 26: return SK_STRAFE;
 	case 30: return SK_FEND;
+	case 96: // Sacrifice
+	case 106: // Charge
+	case 130: // Leap
+	case 142: // Leap Attack
+	case 266: // Blade Fury
+	case 275: // Dragon Flight
+		return SK_SEQ;
 	case 97: return SK_SMITE;
 	case 105: return SK_ZEAL;
 	case 139: return SK_DTHROW;
@@ -210,10 +250,65 @@ static SkillKind KindForSkill(int id) {
 	case 238:
 	case 242: return SK_WOLF;
 	case 248: return SK_FURY;
+	case 251: // Fire Trauma
+	case 256: // Shock Field
+	case 257: // Blade Sentinel
+	case 261: // Charged Bolt Sentry
+	case 262: // Wake of Fire Sentry
+	case 271: // Lightning Sentry
+	case 272: // Inferno Sentry
+	case 276: // Death Sentry
+		return SK_TRAP;
 	case 255: return SK_TALON;
 	case 260: return SK_CLAW;
 	case 270: return SK_KICK;
 	default: return SK_STD;
+	}
+}
+
+static SeqId SeqForSkill(int id) {
+	switch (id) {
+	case 96: return SEQ_SAC;
+	case 106: return SEQ_CHARGE;
+	case 130: return SEQ_LEAP;
+	case 142: return SEQ_LEAPATK;
+	case 266: return SEQ_BLADE;
+	case 275: return SEQ_FLIGHT;
+	default: return SEQ_NONE;
+	}
+}
+
+// Length of one play of the sequence for this weapon. Zero means the dump has
+// no row for that weapon, and the caller keeps the normal swing.
+static int SequenceLength(SeqId seq, int wc, bool throwing) {
+	switch (seq) {
+	case SEQ_SAC:
+		if (wc == WC_1HS) return 7;
+		if (wc == WC_2HS) return 8;
+		if (wc == WC_HTH) return 14;
+		return 0;
+	case SEQ_CHARGE:
+		if (wc == WC_HTH || wc == WC_1HS || wc == WC_1HT || wc == WC_2HS || wc == WC_2HT || wc == WC_STF)
+			return 15;
+		return 0;
+	case SEQ_LEAP:
+		return 15;
+	case SEQ_LEAPATK:
+		if (throwing || wc == WC_HTH || wc == WC_HT1)
+			return 22;
+		if (wc == WC_1HS || wc == WC_1HT)
+			return 25;
+		if (wc == WC_2HS)
+			return 27;
+		if (wc == WC_2HT || wc == WC_STF)
+			return 28;
+		return 0;
+	case SEQ_BLADE:
+		return 19;
+	case SEQ_FLIGHT:
+		return 23;
+	default:
+		return 0;
 	}
 }
 
@@ -224,12 +319,12 @@ static bool UsesStartFrame(SkillKind kind) {
 
 static int Fpa(int fpd, int accel, int start, int calcClass, int wepType, SkillKind kind, int form, int weaponIas, int wsm) {
 	int anim = 256;
-	bool seq = kind == SK_KICK || kind == SK_JAB || kind == SK_FRENZY || kind == SK_DTHROW || kind == SK_CLAW || kind == SK_WW;
+	bool seq = kind == SK_KICK || kind == SK_JAB || kind == SK_FRENZY || kind == SK_DTHROW || kind == SK_CLAW || kind == SK_WW || kind == SK_SEQ;
 	if (calcClass == 1 && wepType == 1 && !seq)
 		anim = 208;
 	if (kind == SK_TRAP)
 		anim = 128;
-	if (form == 1 || form == 2) {
+	if ((form == 1 || form == 2) && kind != SK_SEQ) {
 		int base = fpd;
 		if (wepType == 3 && calcClass >= 0 && calcClass < 7)
 			base = kFrames[2][calcClass][0];
@@ -389,6 +484,7 @@ static void ReadHands(UnitAny* unit, bool secondary, Hands& hands) {
 	hands.hasR = hands.hasL = false;
 	hands.occR = hands.occL = false;
 	hands.twoR = hands.twoL = false;
+	hands.throwR = hands.throwL = false;
 	if (!unit || !unit->pInventory)
 		return;
 
@@ -429,6 +525,7 @@ static void ReadHands(UnitAny* unit, bool secondary, Hands& hands) {
 		hands.wsmR = (int)right->dwspeed;
 		hands.iasR = UnitStat(rightItem, STAT_IAS);
 		hands.wcR = HandClass(right, hands.occL);
+		hands.throwR = IsThrowCode(right->dwwclass);
 		if (left && WeaponClassId(right->dwwclass) == WC_HT1 && WeaponClassId(left->dwwclass) == WC_HT1)
 			hands.wcR = WC_HT1;
 		hands.twoR = IsTwoHandClass(hands.wcR);
@@ -438,30 +535,30 @@ static void ReadHands(UnitAny* unit, bool secondary, Hands& hands) {
 		hands.wsmL = (int)left->dwspeed;
 		hands.iasL = UnitStat(leftItem, STAT_IAS);
 		hands.wcL = HandClass(left, hands.occR);
+		hands.throwL = IsThrowCode(left->dwwclass);
 		hands.twoL = IsTwoHandClass(hands.wcL);
 	}
 }
 
-static int SkillIdOn(UnitAny* unit, bool right) {
+static Skill* SkillOn(UnitAny* unit, bool right) {
 	if (!unit || !unit->pInfo)
-		return 0;
-	Skill* skill = right ? unit->pInfo->pRightSkill : unit->pInfo->pLeftSkill;
-	if (!skill || !skill->pSkillInfo)
-		return 0;
-	return skill->pSkillInfo->wSkillId;
+		return nullptr;
+	return right ? unit->pInfo->pRightSkill : unit->pInfo->pLeftSkill;
 }
 
-static SkillKind ActiveKind(UnitAny* unit) {
-	SkillKind left = KindForSkill(SkillIdOn(unit, false));
-	if (left != SK_STD)
+static Skill* ActiveSkill(UnitAny* unit) {
+	Skill* left = SkillOn(unit, false);
+	int leftId = (left && left->pSkillInfo) ? left->pSkillInfo->wSkillId : 0;
+	if (KindForSkill(leftId) != SK_STD)
 		return left;
-	SkillKind right = KindForSkill(SkillIdOn(unit, true));
-	if (right != SK_STD)
+	Skill* right = SkillOn(unit, true);
+	int rightId = (right && right->pSkillInfo) ? right->pSkillInfo->wSkillId : 0;
+	if (KindForSkill(rightId) != SK_STD)
 		return right;
-	return SK_STD;
+	return left ? left : right;
 }
 
-static void ComputeAttack(int charClass, int form, SkillKind kind, const Hands& hands, int totalIas, int skillRate, AtkOut& out) {
+static void ComputeAttack(int charClass, int form, SkillKind kind, const Hands& hands, int totalIas, int skillRate, SeqId seq, int skillLevel, AtkOut& out) {
 	bool leftMain = (hands.twoL && !hands.twoR) || (!hands.hasR && hands.hasL);
 	bool dual = hands.hasR && hands.hasL && !hands.twoR && !hands.twoL;
 	bool barbOrSin = charClass == 4 || charClass == 6;
@@ -486,13 +583,21 @@ static void ComputeAttack(int charClass, int form, SkillKind kind, const Hands& 
 	int extra = 0;
 	if (kind == SK_JAB || kind == SK_FRENZY || kind == SK_DTHROW || kind == SK_CLAW || kind == SK_WW)
 		extra -= 30;
+	if (kind == SK_SEQ && seq == SEQ_SAC)
+		extra -= 30;
 	if (kind == SK_KICK)
 		extra -= 40;
 	// The attackrate stat is already the acceleration the game swings with:
 	// 100, minus weapon speed, plus skill and aura bonuses. Item IAS is the
 	// only piece still applied on top, through the 120 curve.
+	// Charge, Leap, Leap Attack, Blade Fury and Dragon Flight do not set
+	// UseAttackRate, so they play at a flat 100 and ignore weapon speed and IAS.
 	int accel = ClampAccel(skillRate + extra + EiasOf(primaryIas));
 	int accel2 = ClampAccel(skillRate + extra + EiasOf(secondaryIas));
+	if (kind == SK_SEQ && seq != SEQ_SAC) {
+		accel = 100;
+		accel2 = 100;
+	}
 
 	int cc = CalcClassOf(charClass);
 	int start = 0;
@@ -544,10 +649,24 @@ static void ComputeAttack(int charClass, int form, SkillKind kind, const Hands& 
 		shown = (r1 * 4.0 + r3) / 5.0;
 	}
 	else if (kind == SK_TALON) {
+		int kicks = 3 + skillLevel / 10;
+		if (kicks > 7)
+			kicks = 7;
+		if (kicks < 1)
+			kicks = 1;
 		int r1 = Fpa(4, accel, 0, cc, wep, kind, form, weaponIas, wsm) + 1;
 		int r3 = Fpa(13, accel, 0, cc, wep, kind, form, weaponIas, wsm);
-		swprintf_s(out.text, L"%d/%d/%d/%d/%d", r1, r1, r1, r1, r3);
-		shown = (r1 * 4.0 + r3) / 5.0;
+		wchar_t* cursor = out.text;
+		size_t room = 48;
+		for (int hit = 0; hit < kicks; ++hit) {
+			int part = (hit + 1 == kicks) ? r3 : r1;
+			int wrote = swprintf_s(cursor, room, hit == 0 ? L"%d" : L"/%d", part);
+			if (wrote < 0)
+				break;
+			cursor += wrote;
+			room -= wrote;
+		}
+		shown = (r1 * (double)(kicks - 1) + r3) / (double)kicks;
 	}
 	else if (kind == SK_STRAFE) {
 		int action = kAction[wep][cc];
@@ -575,9 +694,9 @@ static void ComputeAttack(int charClass, int form, SkillKind kind, const Hands& 
 		if (action < 1)
 			action = mode0;
 		int r1 = Fpa(action, accel, start, cc, wep, kind, form, weaponIas, wsm) + 1;
-		int rollback = (int)((256.0 * start + (256 * accel / 100) * r1) / 256.0 * 0.4);
+		int rollback = (int)((256.0 * start + (256 * accel / 100) * r1) / 256.0 * 0.25);
 		int r2 = Fpa(action, accel, rollback, cc, wep, kind, form, weaponIas, wsm) + 1;
-		rollback = (int)((256.0 * rollback + (256 * accel / 100) * r2) / 256.0 * 0.4);
+		rollback = (int)((256.0 * rollback + (256 * accel / 100) * r2) / 256.0 * 0.25);
 		int r3 = Fpa(mode0, accel, rollback, cc, wep, kind, form, weaponIas, wsm);
 		swprintf_s(out.text, L"%d/%d/%d", r1, r2, r3);
 		shown = (r1 + r2 + r3) / 2.0;
@@ -594,6 +713,13 @@ static void ComputeAttack(int charClass, int form, SkillKind kind, const Hands& 
 			shown = (int)(100 * result / 3) / 100.0;
 		else
 			shown = result / 2.0;
+	}
+	else if (kind == SK_SEQ) {
+		bool throwing = leftMain ? hands.throwL : hands.throwR;
+		int frames = SequenceLength(seq, mainWc, throwing);
+		if (frames < 1)
+			frames = mode0;
+		shown = Fpa(frames, accel, 0, cc, wep, kind, form, weaponIas, wsm);
 	}
 	else if (kind == SK_THROW) {
 		shown = Fpa(kThrowFrames[cc], accel, start, cc, wep, kind, form, weaponIas, wsm);
@@ -1588,14 +1714,21 @@ void BreakpointsDisplay::OnDraw() {
 		form = 2;
 	Hands hands;
 	ReadHands(unit, secondary != 0, hands);
-	SkillKind kind = ActiveKind(unit);
+	Skill* skill = ActiveSkill(unit);
+	int skillId = (skill && skill->pSkillInfo) ? skill->pSkillInfo->wSkillId : 0;
+	SkillKind kind = KindForSkill(skillId);
+	SeqId seq = SeqForSkill(skillId);
+	int skillLevel = (skill && unit) ? D2COMMON_GetSkillLevel(unit, skill, TRUE) : 0;
+	if (skillLevel < 0)
+		skillLevel = 0;
 	AtkOut atk;
-	ComputeAttack(charClass, form, kind, hands, ias, skillRate, atk);
+	ComputeAttack(charClass, form, kind, hands, ias, skillRate, seq, skillLevel, atk);
 	std::string nextIas = "MAX";
-	if (ias < 200 && kind != SK_WW) {
+	bool iasMatters = kind != SK_WW && !(kind == SK_SEQ && seq != SEQ_SAC);
+	if (ias < 200 && iasMatters) {
 		for (int n = ias + 1; n <= 200; ++n) {
 			AtkOut trial;
-			ComputeAttack(charClass, form, kind, hands, n, skillRate, trial);
+			ComputeAttack(charClass, form, kind, hands, n, skillRate, seq, skillLevel, trial);
 			if (trial.aps > atk.aps + 0.001) {
 				nextIas = std::to_string(n - ias);
 				break;
