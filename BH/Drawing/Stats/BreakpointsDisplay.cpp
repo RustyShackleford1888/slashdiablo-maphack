@@ -7,6 +7,629 @@
 
 using namespace Drawing;
 
+namespace {
+
+struct BpStep {
+	int need;
+	int frames;
+};
+
+struct Hands {
+	int wsmR;
+	int wsmL;
+	int iasR;
+	int iasL;
+	int wcR;
+	int wcL;
+	bool hasR;
+	bool hasL;
+	bool occR;
+	bool occL;
+	bool twoR;
+	bool twoL;
+};
+
+struct AtkOut {
+	double frames;
+	double aps;
+	wchar_t text[48];
+};
+
+enum {
+	WC_HTH = 0,
+	WC_1HS,
+	WC_1HT,
+	WC_2HS,
+	WC_2HT,
+	WC_STF,
+	WC_BOW,
+	WC_XBW,
+	WC_HT1,
+	WC_COUNT
+};
+
+// d2.lc weapon rows. Class order there is Amazon, Assassin, Barbarian, Druid, Necromancer, Paladin, Sorceress.
+static const int kFrames[9][7][2] = {
+	{{13, 13}, {11, 12}, {12, 12}, {16, 16}, {15, 15}, {14, 14}, {16, 16}},
+	{{0, 0}, {11, 12}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}},
+	{{16, 16}, {15, 15}, {16, 16}, {19, 19}, {19, 19}, {15, 15}, {20, 20}},
+	{{20, 20}, {23, 23}, {18, 18}, {21, 21}, {23, 23}, {18, 19}, {24, 24}},
+	{{15, 15}, {15, 15}, {16, 16}, {19, 19}, {19, 19}, {17, 17}, {19, 19}},
+	{{18, 18}, {23, 23}, {19, 19}, {23, 23}, {24, 24}, {20, 20}, {23, 23}},
+	{{20, 20}, {19, 19}, {19, 19}, {17, 17}, {20, 20}, {18, 18}, {18, 18}},
+	{{14, 14}, {16, 16}, {15, 15}, {16, 16}, {18, 18}, {16, 16}, {17, 17}},
+	{{20, 20}, {21, 21}, {20, 20}, {20, 20}, {20, 20}, {20, 20}, {20, 20}},
+};
+static const int kThrowFrames[7] = {16, 16, 16, 18, 20, 16, 20};
+static const int kAction[9][7] = {
+	{8, 6, 6, 8, 8, 7, 9},
+	{0, 0, 0, 0, 0, 0, 0},
+	{10, 7, 7, 9, 9, 7, 12},
+	{12, 11, 8, 10, 11, 8, 14},
+	{9, 7, 7, 8, 9, 8, 11},
+	{11, 10, 9, 9, 10, 8, 13},
+	{12, 9, 9, 9, 11, 9, 11},
+	{6, 7, 7, 8, 9, 8, 9},
+	{9, 10, 10, 10, 11, 10, 11},
+};
+static const int kStartFrame[9] = {1, 0, 2, 2, 2, 2, 2, 0, 0};
+static const int kSeq[5][9] = {
+	{0, 0, 0, 0, 21, 24, 0, 0, 0},
+	{0, 0, 0, 0, 18, 21, 0, 0, 0},
+	{12, 12, 16, 0, 0, 0, 0, 0, 0},
+	{0, 0, 17, 17, 17, 0, 0, 0, 0},
+	{0, 0, 12, 0, 12, 0, 0, 0, 0},
+};
+
+static const BpStep kFbrAmazonSwing[] = {
+	{0, 17}, {4, 16}, {6, 15}, {11, 14}, {15, 13}, {23, 12}, {29, 11}, {40, 10}, {56, 9}, {80, 8}, {120, 7}, {200, 6}
+};
+static const BpStep kFbrStandard[] = {
+	{0, 5}, {13, 4}, {32, 3}, {86, 2}
+};
+static const BpStep kFbrPaladinHoly[] = {
+	{0, 2}, {86, 1}
+};
+static const BpStep kFbrBarbarian[] = {
+	{0, 7}, {9, 6}, {20, 5}, {42, 4}, {86, 3}
+};
+static const BpStep kFbrSorceress[] = {
+	{0, 9}, {7, 8}, {15, 7}, {27, 6}, {48, 5}, {86, 4}, {200, 3}
+};
+static const BpStep kFbrHuman[] = {
+	{0, 11}, {6, 10}, {13, 9}, {20, 8}, {32, 7}, {52, 6}, {86, 5}, {174, 4}
+};
+static const BpStep kFbrWerebear[] = {
+	{0, 12}, {5, 11}, {10, 10}, {16, 9}, {27, 8}, {40, 7}, {65, 6}, {109, 5}
+};
+static const BpStep kFbrVampire[] = {
+	{0, 15}, {2, 14}, {6, 13}, {10, 12}, {16, 11}, {24, 10}, {34, 9}, {48, 8}, {72, 7}, {117, 6}
+};
+
+static void ApplyBp(int stat, const BpStep* steps, int count, int& frames, std::string& next) {
+	int i = 0;
+	while (i + 1 < count && stat >= steps[i + 1].need)
+		++i;
+	frames = steps[i].frames;
+	if (i + 1 >= count || steps[i + 1].need > 200)
+		next = "MAX";
+	else
+		next = std::to_string(steps[i + 1].need - stat);
+}
+
+// Gear, shield, and aura stats live on the unit's full list. The base-list
+// reader misses fanaticism and the other attack-rate auras.
+static int UnitStat(UnitAny* unit, int stat) {
+	if (!unit)
+		return 0;
+	return (int)D2COMMON_GetUnitStat(unit, stat, 0);
+}
+
+static int WeaponClassId(DWORD code) {
+	switch (code & 0x00FFFFFF) {
+	case 0x736831: return WC_1HS; // 1hs
+	case 0x746831: return WC_1HT; // 1ht
+	case 0x736832: return WC_2HS; // 2hs
+	case 0x746832: return WC_2HT; // 2ht
+	case 0x667473: return WC_STF; // stf
+	case 0x776F62: return WC_BOW; // bow
+	case 0x776278: return WC_XBW; // xbw
+	case 0x317468: return WC_HT1; // ht1
+	case 0x327468: return WC_HT1; // ht2, same A1 timing
+	case 0x736A31: return WC_1HT; // 1js
+	case 0x746A31: return WC_1HT; // 1jt
+	case 0x737331: return WC_1HT; // 1ss
+	case 0x747331: return WC_1HT; // 1st
+	default: return WC_1HS;
+	}
+}
+
+enum SkillKind {
+	SK_STD = 0,
+	SK_THROW,
+	SK_KICK,
+	SK_SMITE,
+	SK_TRAP,
+	SK_WOLF,
+	SK_JAB,
+	SK_ZEAL,
+	SK_FURY,
+	SK_TALON,
+	SK_STRAFE,
+	SK_FEND,
+	SK_FRENZY,
+	SK_DTHROW,
+	SK_CLAW,
+	SK_WW,
+	SK_FERAL
+};
+
+static int EiasOf(int ias) {
+	if (ias <= 0)
+		return ias;
+	int eff = 120 * ias / (ias + 120);
+	if (eff > 75)
+		eff = 75;
+	return eff;
+}
+
+static int ClampAccel(int v) {
+	if (v > 175)
+		return 175;
+	if (v < 15)
+		return 15;
+	return v;
+}
+
+static int CalcClassOf(int charClass) {
+	static const int map[7] = {0, 6, 4, 5, 2, 3, 1};
+	if (charClass < 0 || charClass > 6)
+		return 0;
+	return map[charClass];
+}
+
+static int CalcWepOf(int wc) {
+	static const int map[WC_COUNT] = {0, 2, 4, 3, 5, 6, 7, 8, 1};
+	if (wc < 0 || wc >= WC_COUNT)
+		return 0;
+	return map[wc];
+}
+
+static SkillKind KindForSkill(int id) {
+	switch (id) {
+	case 2: return SK_THROW;
+	case 10: return SK_JAB;
+	case 26: return SK_STRAFE;
+	case 30: return SK_FEND;
+	case 97: return SK_SMITE;
+	case 105: return SK_ZEAL;
+	case 139: return SK_DTHROW;
+	case 145: return SK_FRENZY;
+	case 148: return SK_WW;
+	case 232: return SK_FERAL;
+	case 238:
+	case 242: return SK_WOLF;
+	case 248: return SK_FURY;
+	case 255: return SK_TALON;
+	case 260: return SK_CLAW;
+	case 270: return SK_KICK;
+	default: return SK_STD;
+	}
+}
+
+static bool UsesStartFrame(SkillKind kind) {
+	return kind == SK_STD || kind == SK_WOLF || kind == SK_ZEAL || kind == SK_FURY
+		|| kind == SK_STRAFE || kind == SK_FEND || kind == SK_FERAL;
+}
+
+static int Fpa(int fpd, int accel, int start, int calcClass, int wepType, SkillKind kind, int form, int weaponIas, int wsm) {
+	int anim = 256;
+	bool seq = kind == SK_KICK || kind == SK_JAB || kind == SK_FRENZY || kind == SK_DTHROW || kind == SK_CLAW || kind == SK_WW;
+	if (calcClass == 1 && wepType == 1 && !seq)
+		anim = 208;
+	if (kind == SK_TRAP)
+		anim = 128;
+	if (form == 1 || form == 2) {
+		int base = fpd;
+		if (wepType == 3 && calcClass >= 0 && calcClass < 7)
+			base = kFrames[2][calcClass][0];
+		int inner = (100 + weaponIas - wsm) * anim / 100;
+		if (inner < 1)
+			inner = 1;
+		int mid = (256 * base) / inner;
+		if (mid < 1)
+			mid = 1;
+		anim = (256 * (form == 1 ? 10 : 9)) / mid;
+		if (anim < 1)
+			anim = 1;
+		fpd = form == 1 ? 12 : 13;
+		if (kind == SK_WOLF)
+			fpd = 10;
+		if (form == 2 && kind == SK_FURY && start == 0)
+			fpd = 7;
+		start = 0;
+	}
+	int rate = anim * accel / 100;
+	if (rate < 1)
+		rate = 1;
+	if (kind == SK_WW)
+		return (256 * fpd) / rate;
+	if (kind == SK_FERAL) {
+		int a = (256 * 7 + rate - 1) / rate;
+		int numer = 256 * 13 - rate * a;
+		int b = numer > 0 ? (numer + 2 * rate - 1) / (2 * rate) : 0;
+		int fpa = a + b - 1;
+		return fpa < 1 ? 1 : fpa;
+	}
+	int span = fpd - start;
+	if (span < 1)
+		span = 1;
+	int fpa = (span * 256 + rate - 1) / rate - 1;
+	return fpa < 1 ? 1 : fpa;
+}
+
+static int WhirlFrames(int temp) {
+	int frames = 4;
+	if (temp > 11) frames = 6;
+	if (temp > 14) frames = 8;
+	if (temp > 17) frames = 10;
+	if (temp > 19) frames = 12;
+	if (temp > 22) frames = 14;
+	if (temp > 25) frames = 16;
+	return frames;
+}
+
+static double ApsFrom(double frames) {
+	if (frames <= 0)
+		return 0;
+	return (int)(100.0 * 25.0 / frames) / 100.0;
+}
+
+static void FormatFrames(wchar_t* buf, int count, double frames) {
+	int scaled = (int)(frames * 100.0 + 0.5);
+	if (scaled % 100 == 0)
+		swprintf_s(buf, count, L"%d", scaled / 100);
+	else
+		swprintf_s(buf, count, L"%.2f", frames);
+}
+
+static ItemsTxt* WeaponRow(UnitAny* item) {
+	if (!item || !p_D2COMMON_ItemTxt || !*p_D2COMMON_ItemTxt || !p_D2COMMON_WeaponsTxtRecords)
+		return nullptr;
+	int weapons = (int)*p_D2COMMON_WeaponsTxtRecords;
+	if (weapons <= 0 || (int)item->dwTxtFileNo >= weapons)
+		return nullptr;
+	return &(*p_D2COMMON_ItemTxt)[item->dwTxtFileNo];
+}
+
+static int HandClass(const ItemsTxt* row, bool offOccupied);
+
+static bool IsTwoHandClass(int wc) {
+	return wc == WC_2HS || wc == WC_2HT || wc == WC_STF || wc == WC_BOW || wc == WC_XBW;
+}
+
+static void EquippedAttack(UnitAny* unit, bool secondary, int& wsm, int& wc) {
+	wsm = 0;
+	wc = WC_HTH;
+	if (!unit || !unit->pInventory)
+		return;
+
+	int rightSlot = secondary ? EQUIP_RIGHT_SECONDARY : EQUIP_RIGHT_PRIMARY;
+	int leftSlot = secondary ? EQUIP_LEFT_SECONDARY : EQUIP_LEFT_PRIMARY;
+	ItemsTxt* right = nullptr;
+	ItemsTxt* left = nullptr;
+	bool rightOcc = false;
+	bool leftOcc = false;
+
+	for (UnitAny* item = D2COMMON_GetItemFromInventory(unit->pInventory); item; item = D2COMMON_GetNextItemFromInventory(item)) {
+		if (!item->pItemData || item->pItemData->ItemLocation != STORAGE_NULL)
+			continue;
+		int body = item->pItemData->BodyLocation;
+		bool isRight = body == rightSlot;
+		bool isLeft = body == leftSlot;
+		if (!isRight && !isLeft)
+			continue;
+		if (isRight)
+			rightOcc = true;
+		else
+			leftOcc = true;
+		ItemsTxt* row = WeaponRow(item);
+		if (!row)
+			continue;
+		if (isRight)
+			right = row;
+		else
+			left = row;
+	}
+
+	int rightWc = right ? HandClass(right, leftOcc) : WC_HTH;
+	int leftWc = left ? HandClass(left, rightOcc) : WC_HTH;
+	bool leftMain = (IsTwoHandClass(leftWc) && !IsTwoHandClass(rightWc)) || (!right && left);
+	ItemsTxt* main = leftMain ? left : (right ? right : left);
+	if (!main)
+		return;
+	int mainWc = leftMain ? leftWc : rightWc;
+	if (IsTwoHandClass(mainWc)) {
+		wc = mainWc;
+		wsm = (int)main->dwspeed;
+		return;
+	}
+
+	ItemsTxt* off = (right && left) ? left : nullptr;
+	bool offOccupied = right ? leftOcc : rightOcc;
+	if (off) {
+		wsm = ((int)main->dwspeed + (int)off->dwspeed) / 2;
+		wc = WeaponClassId(main->dwwclass);
+		if (WeaponClassId(main->dwwclass) == WC_HT1 && WeaponClassId(off->dwwclass) == WC_HT1)
+			wc = WC_HT1;
+		return;
+	}
+
+	bool twoHand = main->b2handed || main->b1or2handed;
+	DWORD code = (twoHand && !offOccupied) ? main->dw2handedwclass : main->dwwclass;
+	wc = WeaponClassId(code);
+	wsm = (int)main->dwspeed;
+}
+
+static int HandClass(const ItemsTxt* row, bool offOccupied) {
+	if (!row)
+		return WC_HTH;
+	// A staff, bow, or polearm keeps its two-handed swing. Only a weapon
+	// that can be held in one hand changes class when the other hand is full.
+	bool pureTwo = row->b2handed && !row->b1or2handed;
+	bool twoHand = pureTwo || row->b1or2handed;
+	DWORD code = (pureTwo || (twoHand && !offOccupied)) ? row->dw2handedwclass : row->dwwclass;
+	return WeaponClassId(code);
+}
+
+static void ReadHands(UnitAny* unit, bool secondary, Hands& hands) {
+	hands.wsmR = hands.wsmL = 0;
+	hands.iasR = hands.iasL = 0;
+	hands.wcR = hands.wcL = WC_HTH;
+	hands.hasR = hands.hasL = false;
+	hands.occR = hands.occL = false;
+	hands.twoR = hands.twoL = false;
+	if (!unit || !unit->pInventory)
+		return;
+
+	int rightSlot = secondary ? EQUIP_RIGHT_SECONDARY : EQUIP_RIGHT_PRIMARY;
+	int leftSlot = secondary ? EQUIP_LEFT_SECONDARY : EQUIP_LEFT_PRIMARY;
+	ItemsTxt* right = nullptr;
+	ItemsTxt* left = nullptr;
+	UnitAny* rightItem = nullptr;
+	UnitAny* leftItem = nullptr;
+
+	for (UnitAny* item = D2COMMON_GetItemFromInventory(unit->pInventory); item; item = D2COMMON_GetNextItemFromInventory(item)) {
+		if (!item->pItemData || item->pItemData->ItemLocation != STORAGE_NULL)
+			continue;
+		int body = item->pItemData->BodyLocation;
+		bool isRight = body == rightSlot;
+		bool isLeft = body == leftSlot;
+		if (!isRight && !isLeft)
+			continue;
+		if (isRight)
+			hands.occR = true;
+		else
+			hands.occL = true;
+		ItemsTxt* row = WeaponRow(item);
+		if (!row)
+			continue;
+		if (isRight) {
+			right = row;
+			rightItem = item;
+		}
+		else {
+			left = row;
+			leftItem = item;
+		}
+	}
+
+	if (right) {
+		hands.hasR = true;
+		hands.wsmR = (int)right->dwspeed;
+		hands.iasR = UnitStat(rightItem, STAT_IAS);
+		hands.wcR = HandClass(right, hands.occL);
+		if (left && WeaponClassId(right->dwwclass) == WC_HT1 && WeaponClassId(left->dwwclass) == WC_HT1)
+			hands.wcR = WC_HT1;
+		hands.twoR = IsTwoHandClass(hands.wcR);
+	}
+	if (left) {
+		hands.hasL = true;
+		hands.wsmL = (int)left->dwspeed;
+		hands.iasL = UnitStat(leftItem, STAT_IAS);
+		hands.wcL = HandClass(left, hands.occR);
+		hands.twoL = IsTwoHandClass(hands.wcL);
+	}
+}
+
+static int SkillIdOn(UnitAny* unit, bool right) {
+	if (!unit || !unit->pInfo)
+		return 0;
+	Skill* skill = right ? unit->pInfo->pRightSkill : unit->pInfo->pLeftSkill;
+	if (!skill || !skill->pSkillInfo)
+		return 0;
+	return skill->pSkillInfo->wSkillId;
+}
+
+static SkillKind ActiveKind(UnitAny* unit) {
+	SkillKind left = KindForSkill(SkillIdOn(unit, false));
+	if (left != SK_STD)
+		return left;
+	SkillKind right = KindForSkill(SkillIdOn(unit, true));
+	if (right != SK_STD)
+		return right;
+	return SK_STD;
+}
+
+static void ComputeAttack(int charClass, int form, SkillKind kind, const Hands& hands, int totalIas, int skillRate, AtkOut& out) {
+	bool leftMain = (hands.twoL && !hands.twoR) || (!hands.hasR && hands.hasL);
+	bool dual = hands.hasR && hands.hasL && !hands.twoR && !hands.twoL;
+	bool barbOrSin = charClass == 4 || charClass == 6;
+	int wsm = leftMain ? hands.wsmL : (hands.hasR ? hands.wsmR : hands.wsmL);
+	int wsm2 = hands.wsmL;
+	int weaponIas = leftMain ? hands.iasL : (hands.hasR ? hands.iasR : hands.iasL);
+	int mainWc = leftMain ? hands.wcL : (hands.hasR ? hands.wcR : (hands.hasL ? hands.wcL : WC_HTH));
+	int wep = CalcWepOf(mainWc);
+	if (dual && barbOrSin) {
+		wsm = (hands.wsmR + hands.wsmL) / 2 + hands.wsmR - hands.wsmL;
+		wsm2 = (hands.wsmR + hands.wsmL) / 2;
+		weaponIas = hands.iasR;
+	}
+
+	int primaryIas = totalIas - (dual ? hands.iasL : 0);
+	int secondaryIas = totalIas - (dual ? hands.iasR : 0);
+	if (primaryIas < 0)
+		primaryIas = 0;
+	if (secondaryIas < 0)
+		secondaryIas = 0;
+
+	int extra = 0;
+	if (kind == SK_JAB || kind == SK_FRENZY || kind == SK_DTHROW || kind == SK_CLAW || kind == SK_WW)
+		extra -= 30;
+	if (kind == SK_KICK)
+		extra -= 40;
+	// The attackrate stat is already the acceleration the game swings with:
+	// 100, minus weapon speed, plus skill and aura bonuses. Item IAS is the
+	// only piece still applied on top, through the 120 curve.
+	int accel = ClampAccel(skillRate + extra + EiasOf(primaryIas));
+	int accel2 = ClampAccel(skillRate + extra + EiasOf(secondaryIas));
+
+	int cc = CalcClassOf(charClass);
+	int start = 0;
+	if ((cc == 0 || cc == 6) && UsesStartFrame(kind) && wep >= 0 && wep < 9)
+		start = kStartFrame[wep];
+
+	int mode0 = (wep >= 0 && wep < 9) ? kFrames[wep][cc][0] : 15;
+	int mode1 = (wep >= 0 && wep < 9) ? kFrames[wep][cc][1] : mode0;
+	if (mode0 < 1)
+		mode0 = 15;
+	if (mode1 < 1)
+		mode1 = mode0;
+
+	double shown = 0;
+	out.text[0] = 0;
+
+	if (kind == SK_WW) {
+		if (!hands.hasR && !hands.hasL) {
+			shown = 10;
+		}
+		else {
+			int wwAccel = 100 + weaponIas - (hands.hasR ? hands.wsmR : hands.wsmL);
+			int temp = Fpa(mode0, wwAccel, start, cc, wep, SK_WW, form, weaponIas, hands.hasR ? hands.wsmR : hands.wsmL);
+			shown = WhirlFrames(temp);
+			if (dual) {
+				int wepL = CalcWepOf(hands.wcL);
+				int framesL = kFrames[wepL][cc][0];
+				if (framesL < 1)
+					framesL = mode0;
+				int tempL = Fpa(framesL, 100 + hands.iasL - hands.wsmL, start, cc, wepL, SK_WW, form, hands.iasL, hands.wsmL);
+				shown = (shown + WhirlFrames(tempL)) / 4.0;
+			}
+		}
+	}
+	else if (kind == SK_ZEAL) {
+		int action = kAction[wep][cc];
+		if (action < 1)
+			action = mode0;
+		int r1 = Fpa(action, accel, start, cc, wep, kind, form, weaponIas, wsm) + 1;
+		int r2 = Fpa(action, accel, 0, cc, wep, kind, form, weaponIas, wsm) + 1;
+		int r3 = Fpa(mode0, accel, 0, cc, wep, kind, form, weaponIas, wsm);
+		swprintf_s(out.text, L"%d/%d/%d/%d/%d", r1, r2, r2, r2, r3);
+		shown = (r1 + r2 * 3.0 + r3) / 5.0;
+	}
+	else if (kind == SK_FURY) {
+		int r1 = Fpa(mode0, accel, 0, cc, wep, kind, form, weaponIas, wsm) + 1;
+		int r3 = Fpa(mode0, accel, 1, cc, wep, kind, form, weaponIas, wsm);
+		swprintf_s(out.text, L"%d/%d/%d/%d/%d", r1, r1, r1, r1, r3);
+		shown = (r1 * 4.0 + r3) / 5.0;
+	}
+	else if (kind == SK_TALON) {
+		int r1 = Fpa(4, accel, 0, cc, wep, kind, form, weaponIas, wsm) + 1;
+		int r3 = Fpa(13, accel, 0, cc, wep, kind, form, weaponIas, wsm);
+		swprintf_s(out.text, L"%d/%d/%d/%d/%d", r1, r1, r1, r1, r3);
+		shown = (r1 * 4.0 + r3) / 5.0;
+	}
+	else if (kind == SK_STRAFE) {
+		int action = kAction[wep][cc];
+		if (action < 1)
+			action = mode0;
+		int cap = accel > 149 ? 149 : accel;
+		int r1 = Fpa(action, cap, start, cc, wep, kind, form, weaponIas, wsm) + 1;
+		int rollback = (int)((256.0 * start + (256 * cap / 100) * (r1)) / 256.0 * 0.5);
+		int r2 = Fpa(action, cap, rollback, cc, wep, kind, form, weaponIas, wsm) + 1;
+		rollback = (int)((256.0 * rollback + (256 * cap / 100) * r2) / 256.0 * 0.5);
+		int r3 = Fpa(action, cap, rollback, cc, wep, kind, form, weaponIas, wsm) + 1;
+		rollback = (int)((256.0 * rollback + (256 * cap / 100) * r3) / 256.0 * 0.5);
+		int r4 = Fpa(action, cap, rollback, cc, wep, kind, form, weaponIas, wsm) + 1;
+		rollback = (int)((256.0 * rollback + (256 * cap / 100) * r4) / 256.0 * 0.5);
+		int r5 = Fpa(mode0, cap, rollback, cc, wep, kind, form, weaponIas, wsm);
+		if (r2 == 5 && r3 == 4) {
+			r3 = 5;
+			r5 = 13;
+		}
+		swprintf_s(out.text, L"%d/%d/%d/%d/%d", r1, r2, r3, r4, r5);
+		shown = (r1 + r2 + r3 * 4.0 + r4 * 3.0 + r5) / 10.0;
+	}
+	else if (kind == SK_FEND) {
+		int action = kAction[wep][cc];
+		if (action < 1)
+			action = mode0;
+		int r1 = Fpa(action, accel, start, cc, wep, kind, form, weaponIas, wsm) + 1;
+		int rollback = (int)((256.0 * start + (256 * accel / 100) * r1) / 256.0 * 0.4);
+		int r2 = Fpa(action, accel, rollback, cc, wep, kind, form, weaponIas, wsm) + 1;
+		rollback = (int)((256.0 * rollback + (256 * accel / 100) * r2) / 256.0 * 0.4);
+		int r3 = Fpa(mode0, accel, rollback, cc, wep, kind, form, weaponIas, wsm);
+		swprintf_s(out.text, L"%d/%d/%d", r1, r2, r3);
+		shown = (r1 + r2 + r3) / 2.0;
+	}
+	else if (kind == SK_JAB || kind == SK_FRENZY || kind == SK_DTHROW || kind == SK_CLAW) {
+		int seqIndex = kind == SK_JAB ? 1 : (kind == SK_CLAW ? 2 : (kind == SK_FRENZY ? 3 : 4));
+		int frames = kSeq[seqIndex][wep];
+		if (kind == SK_CLAW && dual)
+			frames = 16;
+		if (frames < 1)
+			frames = mode0;
+		int result = Fpa(frames, accel, 0, cc, wep, kind, form, weaponIas, wsm) + 1;
+		if (kind == SK_JAB)
+			shown = (int)(100 * result / 3) / 100.0;
+		else
+			shown = result / 2.0;
+	}
+	else if (kind == SK_THROW) {
+		shown = Fpa(kThrowFrames[cc], accel, start, cc, wep, kind, form, weaponIas, wsm);
+	}
+	else if (kind == SK_KICK) {
+		shown = Fpa(13, accel, start, cc, wep, kind, form, weaponIas, wsm);
+	}
+	else if (kind == SK_SMITE) {
+		shown = Fpa(12, accel, start, cc, wep, kind, form, weaponIas, wsm);
+	}
+	else if (kind == SK_TRAP) {
+		shown = Fpa(8, accel, start, cc, wep, kind, form, weaponIas, wsm);
+	}
+	else {
+		double first = Fpa(mode0, accel, start, cc, wep, kind, form, weaponIas, wsm);
+		shown = first;
+		if (form == 0 && kind == SK_STD) {
+			double second = Fpa(mode1, accel, start, cc, wep, kind, form, weaponIas, wsm);
+			shown = (first + second) / 2.0;
+			if (dual) {
+				double off = Fpa(12, accel2, 0, cc, wep, kind, form, hands.iasL, wsm2);
+				shown = (shown + off) / 2.0;
+			}
+		}
+	}
+
+	if (shown < 1)
+		shown = 1;
+	out.frames = shown;
+	out.aps = ApsFrom(shown);
+	if (out.text[0] == 0)
+		FormatFrames(out.text, 48, shown);
+}
+
+}
+
 BreakpointsDisplay* BreakpointsDisplay::display = nullptr; // Corrected initialization
 
 BreakpointsDisplay::BreakpointsDisplay(std::string name2) {
@@ -38,7 +661,7 @@ BreakpointsDisplay::~BreakpointsDisplay() {
 }
 
 void BreakpointsDisplay::LoadConfig() {
-	int height = 200;
+	int height = 300;
 	int xPos = 5;
 	SetX(xPos);
 	SetYSize(height);
@@ -90,7 +713,6 @@ void BreakpointsDisplay::Draw() {
 
 void BreakpointsDisplay::OnDraw() {
 	UnitAny* unit = D2CLIENT_GetPlayerUnit();
-	bool isMerc = false;
 	if (!unit)
 		return;
 
@@ -104,7 +726,8 @@ void BreakpointsDisplay::OnDraw() {
 
 	if (D2CLIENT_GetUIState(UI_MERC)) {
 		unit = D2CLIENT_GetMercUnit();
-		isMerc = true;
+		if (!unit)
+			return;
 	}
 	for (auto& hook : Hooks) {
 		hook->OnDraw();
@@ -880,10 +1503,60 @@ void BreakpointsDisplay::OnDraw() {
 	Texthook::Draw(column1, (y += 2), None, 6, Black,
 		L"_______________________");
 	//FBR SECTION
-	Texthook::Draw(column1, y += 12, None, 6, Gold,
-		L"Block Rate:\377c0 %d",
-		(int)D2COMMON_GetUnitStat(unit, STAT_FASTERBLOCK, 0)
-	);
+	int fbr = UnitStat(unit, STAT_FASTERBLOCK);
+	int fbrFrames = 0;
+	std::string nextFbr = "MAX";
+	int charClass = pData ? pData->nCharClass : 0;
+	// Attack animations read the primary hand. Weapon swap parks the other
+	// set in the secondary slots, and reading those was scoring that weapon.
+	bool secondary = false;
+	int wsm = 0;
+	int wc = WC_HTH;
+	EquippedAttack(unit, secondary != 0, wsm, wc);
+
+	const BpStep* fbrSteps = kFbrStandard;
+	int fbrCount = sizeof(kFbrStandard) / sizeof(kFbrStandard[0]);
+	if (charClass == 0 && wc == WC_1HS) {
+		fbrSteps = kFbrAmazonSwing;
+		fbrCount = sizeof(kFbrAmazonSwing) / sizeof(kFbrAmazonSwing[0]);
+	}
+	else if (charClass == 1 || (charClass == 5 && D2COMMON_GetUnitState(unit, 139))) {
+		fbrSteps = kFbrSorceress;
+		fbrCount = sizeof(kFbrSorceress) / sizeof(kFbrSorceress[0]);
+	}
+	else if (charClass == 2 && D2COMMON_GetUnitState(unit, 176)) {
+		fbrSteps = kFbrVampire;
+		fbrCount = sizeof(kFbrVampire) / sizeof(kFbrVampire[0]);
+	}
+	else if (charClass == 2 || charClass == 5) {
+		if (charClass == 5 && D2COMMON_GetUnitState(unit, 140)) {
+			fbrSteps = kFbrWerebear;
+			fbrCount = sizeof(kFbrWerebear) / sizeof(kFbrWerebear[0]);
+		}
+		else {
+			fbrSteps = kFbrHuman;
+			fbrCount = sizeof(kFbrHuman) / sizeof(kFbrHuman[0]);
+		}
+	}
+	else if (charClass == 3 && D2COMMON_GetUnitState(unit, 101)) {
+		fbrSteps = kFbrPaladinHoly;
+		fbrCount = sizeof(kFbrPaladinHoly) / sizeof(kFbrPaladinHoly[0]);
+	}
+	else if (charClass == 4) {
+		fbrSteps = kFbrBarbarian;
+		fbrCount = sizeof(kFbrBarbarian) / sizeof(kFbrBarbarian[0]);
+	}
+	ApplyBp(fbr, fbrSteps, fbrCount, fbrFrames, nextFbr);
+
+	Texthook::Draw(column1, (y += 12), None, 6, Gold, L"Block Rate:\377c0 %d%%", fbr);
+	Texthook::Draw(column2, (y += 16), None, 6, Gold,
+		L"\377c0Frames:%d",
+		fbrFrames);
+	Texthook::Draw(column2, (y += 16), None, 6, Gold,
+		L"\377c0Next BP:%s%S%s",
+		(nextFbr == "MAX" ? L"" : L"+"),
+		nextFbr.c_str(),
+		(nextFbr == "MAX" ? L"" : L"%"));
 	Texthook::Draw(column1, (y += 2), None, 6, Black,
 		L"_______________________");
 	//FHR SECTION
@@ -898,22 +1571,45 @@ void BreakpointsDisplay::OnDraw() {
 		(nextBreakpointFHR == "MAX" ? L"" : L"%"));
 	Texthook::Draw(column1, (y += 2), None, 6, Black,
 		L"_______________________");
-	//FRW SECTION
-	Texthook::Draw(column1, y += 12, None, 6, Gold,
-		L"Run/Walk:\377c0 %d",
-		(int)D2COMMON_GetUnitStat(unit, STAT_FASTERRUNWALK, 0)
-	);
+	//FRW SECTION. Run/Walk has no frame breakpoints.
+	Texthook::Draw(column1, (y += 12), None, 6, Gold, L"Run/Walk:\377c0 %d%%",
+		UnitStat(unit, STAT_FASTERRUNWALK));
 	Texthook::Draw(column1, (y += 2), None, 6, Black,
 		L"_______________________");
-	//IAS SECTION
-	Texthook::Draw(column1, (y += 12), None, 6, Gold,
-		L"Attack Rate:\377c0 %d",
-		(int)D2COMMON_GetUnitStat(unit, STAT_ATTACKRATE, 0));
-	Texthook::Draw(column1, (y += 2), None, 6, Black,
-		L"_______________________");
-	Texthook::Draw(column1, y += 12, None, 6, Gold,
-		L"IAS:\377c0 %d",
-		(int)D2COMMON_GetUnitStat(unit, STAT_IAS, 0));
+	// IAS from gear, attack rate from skills and auras, weapon speed from what is equipped.
+	int ias = UnitStat(unit, STAT_IAS);
+	int skillRate = UnitStat(unit, STAT_ATTACKRATE);
+	if (charClass < 0 || charClass > 6)
+		charClass = 0;
+	int form = 0;
+	if (D2COMMON_GetUnitState(unit, 140))
+		form = 1;
+	else if (D2COMMON_GetUnitState(unit, 139))
+		form = 2;
+	Hands hands;
+	ReadHands(unit, secondary != 0, hands);
+	SkillKind kind = ActiveKind(unit);
+	AtkOut atk;
+	ComputeAttack(charClass, form, kind, hands, ias, skillRate, atk);
+	std::string nextIas = "MAX";
+	if (ias < 200 && kind != SK_WW) {
+		for (int n = ias + 1; n <= 200; ++n) {
+			AtkOut trial;
+			ComputeAttack(charClass, form, kind, hands, n, skillRate, trial);
+			if (trial.aps > atk.aps + 0.001) {
+				nextIas = std::to_string(n - ias);
+				break;
+			}
+		}
+	}
+	Texthook::Draw(column1, (y += 12), None, 6, Gold, L"IAS:\377c0 %d%%", ias);
+	Texthook::Draw(column2, (y += 16), None, 6, Gold, L"\377c0Frames:%s", atk.text);
+	Texthook::Draw(column2, (y += 16), None, 6, Gold, L"\377c0APS:%.2f", atk.aps);
+	Texthook::Draw(column2, (y += 16), None, 6, Gold,
+		L"\377c0Next BP:%s%S%s",
+		(nextIas == "MAX" ? L"" : L"+"),
+		nextIas.c_str(),
+		(nextIas == "MAX" ? L"" : L"%"));
 	Texthook::Draw(column1, (y += 2), None, 6, Black,
 		L"_______________________");
 	y += 8;

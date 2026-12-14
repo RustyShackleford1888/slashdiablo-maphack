@@ -401,6 +401,10 @@ VARPTR(D2COMMON, AutoMagicTxt, AutoMagicTxt*, 0x9FBC8, 0xA4CE4)
 
 VARPTR(D2COMMON, ArmorTxt, ItemsTxt*, 0x9FBA4, 0xA4CC0)
 VARPTR(D2COMMON, ArmorTxtRecords, DWORD, 0x9FBA8, 0xA4CC4)
+// Combined item records. Weapons are the first WeaponsTxtRecords rows.
+VARPTR(D2COMMON, ItemTxt, ItemsTxt*, 0x9FB98, 0xA4CB4)
+VARPTR(D2COMMON, ItemTxtRecords, DWORD, 0x9FB94, 0xA4CB0)
+VARPTR(D2COMMON, WeaponsTxtRecords, DWORD, 0x9FBA0, 0xA4CBC)
 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////
