@@ -20,6 +20,7 @@ private:
     Drawing::UITab* aurasTab;
     Drawing::UITab* gainEffectsTab;
     Drawing::UITab* charmsTab;
+    Drawing::UITab* craftingTab;
     Drawing::Texthook* closeButton;  // Close button [X] in upper right corner
     
     // Corruptions data
@@ -43,6 +44,15 @@ private:
     // Charms display
     bool charmsDisplayed;  // Track if hooks have been created
     std::vector<Drawing::Texthook*> charmsTextHooks;  // Store text hooks to prevent leaks
+
+    // Crafting display. Lines keep their unscrolled Y so Page Up/Down can move them.
+    bool craftingDisplayed;
+    int craftingScroll;
+    int craftingContentHeight;
+    std::vector<Drawing::Texthook*> craftingTextHooks;
+    std::vector<int> craftingBaseY;
+    std::vector<Drawing::Linehook*> craftingRules;
+    std::vector<int> craftingRuleY;
     
     // Hotkey for opening/closing glossary
     unsigned int glossaryKey;
@@ -68,6 +78,8 @@ private:
     void LoadEffectsData();
     void DisplayEffects();
     void DisplayCharms();
+    void DisplayCrafting();
+    void ApplyCraftingScroll();
     
     // Helper functions for text wrapping
     std::vector<std::string> WrapText(const std::string& text, unsigned int maxWidth, unsigned int font);
@@ -79,12 +91,15 @@ public:
     Glossary() : Module("Glossary"), glossaryUI(nullptr), 
                  corruptionsTab(nullptr), aurasTab(nullptr), 
                  gainEffectsTab(nullptr), charmsTab(nullptr),
+                 craftingTab(nullptr),
                  corruptionsData(nullptr), corruptionsDataLoaded(false),
                  corruptionsDisplayed(false), closeButton(nullptr),
                  aurasData(nullptr), aurasDataLoaded(false),
                  aurasDisplayed(false), effectsData(nullptr),
                  effectsDataLoaded(false), effectsDisplayed(false),
-                 charmsDisplayed(false), glossaryKey(0) {
+                 charmsDisplayed(false), craftingDisplayed(false),
+                 craftingScroll(0), craftingContentHeight(0),
+                 glossaryKey(0) {
         InitializeCriticalSection(&dataCrit);
     };
     

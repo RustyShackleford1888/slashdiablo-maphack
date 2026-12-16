@@ -152,6 +152,7 @@ void Glossary::InitializeUI() {
     aurasTab = new UITab("Auras", glossaryUI);
     gainEffectsTab = new UITab("Effects", glossaryUI);
     charmsTab = new UITab("Charms", glossaryUI);
+    craftingTab = new UITab("Crafting", glossaryUI);
     
     // Create close button [X] in upper right corner
     // Position will be updated in OnDraw when window is centered
@@ -296,6 +297,22 @@ void Glossary::OnUnload() {
         if (hook) delete hook;
     }
     charmsTextHooks.clear();
+
+    for (auto hook : craftingTextHooks) {
+        if (craftingTab && hook)
+            craftingTab->Hooks.remove(hook);
+        if (hook) delete hook;
+    }
+    craftingTextHooks.clear();
+    craftingBaseY.clear();
+    for (auto rule : craftingRules) {
+        if (craftingTab && rule)
+            craftingTab->Hooks.remove(rule);
+        if (rule) delete rule;
+    }
+    craftingRules.clear();
+    craftingRuleY.clear();
+    craftingDisplayed = false;
     
     // Clean up close button
     if (closeButton) {
@@ -329,6 +346,7 @@ void Glossary::OnUnload() {
         aurasTab = nullptr;
         gainEffectsTab = nullptr;
         charmsTab = nullptr;
+        craftingTab = nullptr;
     }
 }
 
@@ -421,6 +439,10 @@ void Glossary::OnDraw() {
         // Display charms information if tab is active
         if (charmsTab && charmsTab->IsActive()) {
             DisplayCharms();
+        }
+
+        if (craftingTab && craftingTab->IsActive()) {
+            DisplayCrafting();
         }
     } else if (closeButton) {
         // Hide close button when window is not visible
@@ -542,6 +564,21 @@ void Glossary::OnKey(bool up, BYTE key, LPARAM lParam, bool* block) {
             }
         }
         
+        *block = true;
+        return;
+    }
+
+    if ((key == VK_PRIOR || key == VK_NEXT) && glossaryUI && craftingTab &&
+        glossaryUI->IsVisible() && !glossaryUI->IsMinimized() && craftingTab->IsActive()) {
+        int page = (int)craftingTab->GetYSize() - 28;
+        if (page < 40)
+            page = 40;
+        if (key == VK_NEXT)
+            craftingScroll += page;
+        else
+            craftingScroll -= page;
+        if (craftingScroll < 0)
+            craftingScroll = 0;
         *block = true;
         return;
     }
@@ -1937,6 +1974,276 @@ void Glossary::DisplayCharms() {
         // If display fails, continue anyway
     }
     
+    glossaryUI->Unlock();
+}
+
+void Glossary::ApplyCraftingScroll() {
+    if (!craftingTab)
+        return;
+
+    const int lineHeight = 8;
+    int viewH = (int)craftingTab->GetYSize();
+    int maxScroll = craftingContentHeight - viewH;
+    if (maxScroll < 0)
+        maxScroll = 0;
+    if (craftingScroll > maxScroll)
+        craftingScroll = maxScroll;
+    if (craftingScroll < 0)
+        craftingScroll = 0;
+
+    int visibleBottom = viewH;
+    for (size_t i = 0; i < craftingTextHooks.size(); ++i) {
+        Texthook* hook = craftingTextHooks[i];
+        if (!hook)
+            continue;
+        int y = craftingBaseY[i] - craftingScroll;
+        bool show = y >= 0 && y + lineHeight <= visibleBottom;
+        hook->SetActive(show);
+        if (show)
+            hook->SetBaseY((unsigned int)y);
+    }
+
+    for (size_t i = 0; i < craftingRules.size(); ++i) {
+        Linehook* rule = craftingRules[i];
+        if (!rule)
+            continue;
+        int y = craftingRuleY[i] - craftingScroll;
+        bool show = y >= 1 && y < visibleBottom;
+        rule->SetActive(show);
+        if (show) {
+            rule->SetBaseY((unsigned int)y);
+            rule->SetY2((unsigned int)y);
+        }
+    }
+}
+
+void Glossary::DisplayCrafting() {
+    if (!craftingTab || !glossaryUI || !D2CLIENT_GetPlayerUnit())
+        return;
+    if (!glossaryUI->IsActive() || glossaryUI->IsMinimized() || !glossaryUI->IsVisible())
+        return;
+    if (!craftingTab->IsActive())
+        return;
+    if (craftingDisplayed) {
+        ApplyCraftingScroll();
+        return;
+    }
+
+    struct SlotTable {
+        const char* name;
+        int rows;
+        const char* cell[3][7];
+    };
+
+    // Column order on the crafting table: Wrath, Agility, Wisdom, Vigor, Bliss, Unity, Death.
+    static const char* gems[] = {
+        "Ruby", "Emerald", "Sapphire", "Amethyst", "Topaz", "Diamond", "Skull"
+    };
+    static const SlotTable slots[] = {
+        {"Weapon", 3, {{
+            "-(2-3)% to Enemy Physical Resistance", "(12-16)% Increased Attack Speed", "(10-14)% Faster Cast Rate",
+            "+(12-20) Life Gained on Hit", "+5 Maximum Lightning Damage per Energy", "+1 to All Skills",
+            "4% Crushing Blow per 100 Strength"
+        }, {
+            "(2-3)% Life leech", "(20-25)% Increased Attack Rating", "(6-8)% Increased Elemental Damage",
+            "Slows Target by (8-10)%", "(2-3)% Mana leech", "+(10-15)% Elemental Resistances",
+            "-(8-10)% Enemy Defense"
+        }, {
+            "+(15-20) to Strength", "+(15-20) to Dexterity", "+(15-20) to Energy",
+            "+(20-25) to Vitality", "(7-10)% Deadly Strike", "+(3-4)% Magic Resistance",
+            "Stuns Target +8"
+        }}},
+        {"Armor", 3, {{
+            "2% of Life Replenished on Kill", "(10-20)% Faster Run/Walk", "+(10-15)% Elemental Resistances",
+            "(40-50)% Enhanced Defense", "1% Life Regeneration per second", "+(3-5) Magic and Elemental Damage Reduction",
+            "+(3-4) Physical Damage Reduction"
+        }, {
+            "8% Increased Attack Speed per 100 Strength", "10% Faster Hit Recovery per 100 Dexterity", "(16-20)% Increased Mana Regeneration",
+            "+(2-3)% Physical Resistance", "Poison Length Reduced by (20-25)%", "+(3-4)% Magic Resistances",
+            "+(4-5)% Increased Maximum Life"
+        }, {
+            "+(15-20) to Strength", "+(20-25) to Dexterity", "+(15-20) to Energy",
+            "+(15-20) to Vitality", "(5-7)% Lightning Absorb", "+(8-10) to All Attributes",
+            "Half Freeze Duration"
+        }}},
+        {"Helm", 3, {{
+            "(2-3)% Life Leech", "(4-6)% Faster Run/Walk", "-(1-3)% to Enemy Elemental Resistances",
+            "+(100-200)% Enhanced Defense", "+(3-4) Life gained when struck", "+(3-5) Magic and Elemental Damage Reduction",
+            "+(3-4) Physical Damage Reduction"
+        }, {
+            "(15-20)% Enhanced Damage", "(12-16)% Faster Hit Recovery", "+(2-3) Mana gained on kill",
+            "+(10-15) Life gained on Kill", "+(6-9)% Projectile Pierce Chance", "+(6-10) Magic Absorb",
+            "-(4-5)% Enemy Defense"
+        }, {
+            "(3-4)% Fire Absorb", "+(250-350) to Attack Rating", "+(20-25) to Mana",
+            "+(25-30) to Life", "+(25-30)% Magic Find", "+(4-5) to All Attributes",
+            "Prevent Monster Heal"
+        }}},
+        {"Shield", 3, {{
+            "-(3-4)% to Enemy Fire Resistance", "-(3-4)% to Enemy Poison Resistance", "-(3-4)% to Enemy Cold Resistance",
+            "+5% Chance to Block", "-(3-4)% to Enemy Lightning Resistance", "+(15-20) Magic and Elemental Damage Reduction",
+            "-(5-6)% to Enemy Physical Resistance"
+        }, {
+            "+(25-30)% Fire Resistance", "+(25-30)% Poison Resistance", "+(25-30)% Cold Resistance",
+            "+(5-6)% Physical Resistance", "+(25-30)% Lightning Resistance", "+(8-12)% Magic Resistance",
+            "+(7-10) Physical Damage Reduction"
+        }, {
+            "+(4-5) Life Gained on Striking", "(4-5)% Increased Dexterity", "+(4-5) Mana Gained on Striking",
+            "(4-5)% Increased Vitality", "+(20-25)% Magic Find", "1% Life Regenerated per Second",
+            "5% Chance to gain 4 seconds of Carnage on Kill"
+        }}},
+        {"Belt", 3, {{
+            "(3-4)% Crushing Blow", "(3-4)% Faster Run/Walk", "(6-9)% Faster Cast Rate",
+            "(10-15)% Faster Block Rate", "(10-15)% Increased Potion Effect", "(3-4)% Increased Elemental Damage",
+            "-(2-3)% to Enemy Poison Resistance"
+        }, {
+            "+(8-12) Fire Absorb", "(4-5)% Deadly Strike", "(20-30)% Increased Mana Regeneration",
+            "+4% Physical Resistance per 100 Energy", "Half Freeze Duration", "+(6-8)% Elemental Resistances",
+            "-(2-3)% to Enemy Physical Resistance"
+        }, {
+            "(20-25)% Enhanced Damage", "+(50-60) to Attack Rating", "(2-3)% Increased Maximum Mana",
+            "(2-3)% Increased Maximum Life", "+1 to Lightning Skills", "+(4-5) to All Attributes",
+            "(10-14)% Increased Minion Damage"
+        }}},
+        {"Gloves", 3, {{
+            "-(2-3)% to Enemy Fire Resistance", "(4-5)% Increased Attack Speed", "(4-6)% Faster Cast Rate",
+            "Adds 10-20 Damage", "(2-3)% Life Leech", "+1 to Magic Skills",
+            "(4-5)% Crushing Blow"
+        }, {
+            "Knockback", "(6-8)% Faster Hit Recovery", "-1% to Enemy Cold Resistance per 100 Dexterity",
+            "+(2-3) Life Gained on Striking", "Poison Length Reduced By (5-10)%", "-5% Reduced Skill Cooldown Per 100 Strength",
+            "+(5-6)% Increased Poison Damage"
+        }, {
+            "+(20-25) to Life", "(15-20)% Increased Attack Rating", "+(20-25) to Mana",
+            "+(2-3) Physical Damage Reduction", "Slows Target by (4-5)%", "(2-3)% Magic Absorb",
+            "Stuns Target +2"
+        }}},
+        {"Boots", 3, {{
+            "+(15-20)% Fire Resistance", "+(15-20)% Poison Resistance", "+(15-20)% Cold Resistance",
+            "+(2-3)% Physical Resistance", "+(15-20)% Lightning Resistance", "-(4-5)% Reduced Skill Cooldown",
+            "(10-15)% Enhanced Damage"
+        }, {
+            "2% of Life Replenished on Kill", "(6-8)% Faster Run/Walk", "2% of Mana Replenished on Kill",
+            "+(4-5) Life gained when Struck", "+(5-6)% Increased Lightning Damage", "-(2-3)% to Enemy Magic Resistance",
+            "-(4-5)% Enemy Defense"
+        }, {
+            "+(10-15) to Strength", "+(10-15) to Dexterity", "+(10-15) to Energy",
+            "+(10-15) to Vitality", "+(15-20)% Magic Find", "+(4-5) to All Attributes",
+            "(8-10)% Increased Minion Damage"
+        }}},
+        {"Ring", 2, {{
+            "+1 Maximum Fire Damage Per Energy", "(10-15)% Increased Attack Rating", "(5-6)% Faster Cast Rate",
+            "+4 to Defense per Character Level", "-(2-3)% to Enemy Lightning Resistance", "+(6-8)% Elemental Resistances",
+            "(6-8)% Reduced Duration of Curses on You"
+        }, {
+            "+(15-20) to Strength", "+(15-20) to Dexterity", "+(15-20) to Energy",
+            "+(20-25) to Vitality", "+(10-15)% Magic Find", "+(5-6) to All Attributes",
+            "+(3-4)% Chance of Crushing Blow"
+        }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr }}},
+        {"Amulet", 2, {{
+            "(20-25)% Enhanced Damage", "(4-5)% Increased Attack Speed", "(20-25)% Increased Mana Regeneration",
+            "+(3-4)% Physical Resistance", "1% Life Regeneration per second", "+4% Magic Resistance per 100 Energy",
+            "(5-6)% Chance of Crushing Blow"
+        }, {
+            "(3-4)% Life Leech", "(12-15)% Faster Hit Recovery", "(4-5)% Cold Absorb",
+            "+(3-5) Physical Damage Reduction", "Half Freeze Duration", "-(8-10)% Reduced Skill Cooldown",
+            "Stuns Target +4"
+        }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr }}},
+        {"Quiver", 2, {{
+            "(6-8)% Increased Fire Damage", "-3% to Enemy Poison Resistance per 100 Energy", "+1 to Cold Skills",
+            "Adds 10-20 Damage", "+(16-20)% Increased Potion Effect", "+1 to All Skills",
+            "-2% to Enemy Physical Resistance per 100 Strength"
+        }, {
+            "2% Life Replenished on Kill", "(6-8)% Increased Attack Speed", "(3-4)% Mana Leech",
+            "(12-16)% Faster Hit Recovery", "+(8-10)% Projectile Pierce Chance", "-(2-3)% to Enemy Magic Resistance",
+            "+(3-4) Life Gained on Striking"
+        }, { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr }}}
+    };
+
+    glossaryUI->Lock();
+    try {
+        const unsigned int font = 6;
+        const int lineHeight = 8;
+        const int padding = 4;
+        const int gap = 3;
+        int tabWidth = (int)craftingTab->GetXSize();
+        int inner = tabWidth - padding * 2;
+        int labelW = 52;
+        int colW = (inner - labelW - gap * 7) / 7;
+        if (colW < 28) {
+            labelW = 40;
+            colW = (inner - labelW - gap * 7) / 7;
+        }
+        if (colW < 16)
+            colW = 16;
+        int currentY = padding;
+
+        auto place = [&](int x, int y, const std::string& text, TextColor color, int width) -> int {
+            std::vector<std::string> wrapped = WrapText(text, (unsigned int)width, font);
+            if (wrapped.empty())
+                wrapped.push_back(text);
+            int lineY = y;
+            for (const auto& line : wrapped) {
+                Texthook* hook = new Texthook(craftingTab, (unsigned int)x, (unsigned int)lineY, "%s", line.c_str());
+                if (hook) {
+                    hook->SetColor(color);
+                    hook->SetFont(font);
+                    craftingTextHooks.push_back(hook);
+                    craftingBaseY.push_back(lineY);
+                }
+                lineY += lineHeight;
+            }
+            return lineY - y;
+        };
+
+        int labelX = padding;
+        int gemX = padding + labelW + gap;
+        int ruleX2 = padding + inner;
+        auto addRule = [&](int y) {
+            Linehook* rule = new Linehook(craftingTab, (unsigned int)padding, (unsigned int)y, (unsigned int)ruleX2, (unsigned int)y);
+            if (!rule)
+                return;
+            rule->SetColor(Grey);
+            craftingRules.push_back(rule);
+            craftingRuleY.push_back(y);
+        };
+
+        int headerHeight = 0;
+        for (int gem = 0; gem < 7; ++gem) {
+            int h = place(gemX + gem * (colW + gap), currentY, gems[gem], Gold, colW);
+            if (h > headerHeight)
+                headerHeight = h;
+        }
+        currentY += headerHeight + 3;
+        addRule(currentY);
+        currentY += 5;
+
+        for (const auto& slot : slots) {
+            int rowY = currentY;
+            int rowHeight = place(labelX, rowY, slot.name, Gold, labelW);
+            for (int gem = 0; gem < 7; ++gem) {
+                int cellY = rowY;
+                int cellHeight = 0;
+                for (int row = 0; row < slot.rows; ++row) {
+                    if (!slot.cell[row][gem])
+                        continue;
+                    int h = place(gemX + gem * (colW + gap), cellY, slot.cell[row][gem], White, colW);
+                    cellY += h;
+                    cellHeight += h;
+                }
+                if (cellHeight > rowHeight)
+                    rowHeight = cellHeight;
+            }
+            currentY += rowHeight + 3;
+            addRule(currentY);
+            currentY += 5;
+        }
+
+        craftingContentHeight = currentY;
+        craftingDisplayed = true;
+        ApplyCraftingScroll();
+    } catch (...) {
+    }
     glossaryUI->Unlock();
 }
 
